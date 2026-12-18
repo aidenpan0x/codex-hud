@@ -108,3 +108,18 @@ test('stdio MCP handles discovery, bad URI, notifications and two different thre
   assert.match(response(4),/two/);
   assert.doesNotMatch(response(4),/one|Bedrock/);
 });
+
+test('panel splits the quotas, keeps all six rows and does not invent data', async () => {
+  const { terminalText } = await import('../codex/terminal.mjs');
+  const panel = state => terminalText(render(state, null, 0, config, true), false).split('\n');
+  const rows = panel(sample);
+  assert.deepEqual(rows.map(s => s.split(/\s+/)[1]), ['Model','Project','Context','5h','Weekly','Session']);
+  assert.match(rows[3], /0% left/);
+  assert.match(rows[4], /81% left/);
+  assert.match(rows[5], /Refine the footer/);
+  const empty = panel({thread: {workspace:{cwd:'/work'}, usage:{context:{}}, approval:{policy:'on-request'}}});
+  assert.equal(empty.length, 6);
+  for (const line of empty.slice(2, 5)) assert.match(line, /—$/);
+  assert.doesNotMatch(terminalText(render(sample), false), /\x1b/);
+  assert.match(terminalText(render(sample), true), /\x1b\[38;2;/);
+});

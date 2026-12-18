@@ -34,6 +34,17 @@ Start a new Codex conversation. Open `/statusline`, select **Choose a status lin
 
 To switch back, select **Default status line** in the same menu. To remove the registration, run `codex mcp remove codex-hud`.
 
+## Six-row panel
+
+Codex CLI 0.179.0 limits its fullscreen footer to four rows including hints. With tmux installed and at least 16 terminal rows, run either command below to give the model, project, context, five-hour quota, weekly quota and session one row each.
+
+```sh
+./codex/codex-hud.mjs
+./codex/codex-hud.mjs resume --last
+```
+
+The launcher starts a private tmux server and runs `codex --no-daemon`. Rendered content travels over a per-launch Unix socket. Exiting closes the panel. The regular `codex` command and existing tmux sessions are unchanged. Missing context and quota data appear as `—`. Long fields clip at the right edge to keep each row independent. Use `npm run preview -- --panel` to preview sample data.
+
 ## Configuration
 
 Override [the defaults](codex/config.json) in `codex/local.json`, then restart the provider. This example hides the session title, shows the last two path components and switches both quota bars to consumed percentages.

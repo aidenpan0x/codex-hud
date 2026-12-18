@@ -34,6 +34,17 @@ codex mcp add codex-hud -- "$(command -v node)" "$PWD/codex/server.mjs"
 
 恢复原状态栏时选择 **Default status line**。如需移除服务，执行 `codex mcp remove codex-hud`。
 
+## 六行独立面板
+
+Codex CLI 0.179.0 的内置底栏最多容纳四行，快捷键提示也会占用空间。要让模型、项目、上下文、5 小时额度、周额度和会话各占一行，在安装了 tmux 的终端中运行以下命令。终端至少需要 16 行。
+
+```sh
+./codex/codex-hud.mjs
+./codex/codex-hud.mjs resume --last
+```
+
+启动器使用独立的 tmux 服务和 `codex --no-daemon`，通过本次运行专用的 Unix 套接字传递显示内容。退出时会关闭面板。普通 `codex` 命令和现有 tmux 会话保持原样。缺少上下文或额度数据时显示 `—`。每项只占一行，过长的内容会在右边界裁掉。运行 `npm run preview -- --panel` 可预览模拟数据。
+
 ## 自定义
 
 在 `codex/local.json` 中覆盖[默认配置](codex/config.json)，重启服务后生效。例如只显示两级路径、隐藏会话名、用已消耗百分比显示额度。

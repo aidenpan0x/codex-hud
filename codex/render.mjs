@@ -76,7 +76,7 @@ function context(f, ctx) {
   return [bar, value, display.contextValue === 'remaining' ? 'left' : 'used'].filter(Boolean).join(' ');
 }
 
-export function render(state, gitStatus = null, now = Date.now(), config = settings.config) {
+export function render(state, gitStatus = null, now = Date.now(), config = settings.config, panel = false) {
   if (!state?.thread) return null;
   const f = toFrame(state, gitStatus, now, config);
   const { model = {}, agent, usage, permissions, approval } = state.thread;
@@ -92,16 +92,21 @@ export function render(state, gitStatus = null, now = Date.now(), config = setti
   const daybreak = program === 'standard' ? 'Daybreak off' : program.replaceAll('_', ' ');
   const version = clean(state.app?.cli_version, 24);
   const credits = usage?.cost?.total_credits;
+  const ctx = context(f, usage?.context);
+  const five = quota(f, panel ? '' : '5h', limits?.fiveHour, limits?.fiveHourResetAt, 300);
+  const week = quota(f, panel ? '' : 'Weekly', limits?.sevenDay, limits?.sevenDayResetAt, 10080);
+  const quotas = panel && display.showUsage ? [
+    line('5h', 'timer', colors.usage, five || '—'),
+    line('Weekly', 'timer', colors.usage, week || '—'),
+  ] : [line('Usage', 'timer', colors.usage, five, week)];
   const rows = [
     line('Model', 'code', colors.model,
       display.showModel && modelBadge(f, null), clean(model.service_tier_display_name || model.service_tier),
       daybreak, run && text('● ' + run, run === 'waiting' ? 'yellow' : 'status-state', 'bold')),
     line('Project', 'branch', colors.project, ...projectParts(f, 'compact'),
       clean(model.provider), version && label('v' + version, colors)),
-    line('Context', 'circle-dashed', colors.context, context(f, usage?.context), io && label(io, colors)),
-    line('Usage', 'timer', colors.usage,
-      quota(f, '5h', limits?.fiveHour, limits?.fiveHourResetAt, 300),
-      quota(f, 'Weekly', limits?.sevenDay, limits?.sevenDayResetAt, 10080)),
+    line('Context', 'circle-dashed', colors.context, ctx || (panel && !io && '—'), io && label(io, colors)),
+    ...quotas,
     line('Session', 'info', 'status-thread', sessionNamePart(f),
       clean(permissions?.display_name), clean(approval?.policy), costPart(f),
       display.showCost && valid(credits) && credits + ' credits'),
