@@ -6,12 +6,14 @@
   "main": "codex/server.mjs",
   "files": [
     "codex/*.mjs",
+    "codex/HUDWindow.swift",
     "codex/config.json",
     "codex/sample.json",
     "src/",
     "collector.mjs"
   ],
   "scripts": {
+    "build:window": "xcrun swiftc -O codex/HUDWindow.swift -o codex/hud-window",
     "start": "node codex/server.mjs",
     "preview": "node codex/preview.mjs",
     "codex:preview": "node codex/preview.mjs",

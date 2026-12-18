@@ -1,9 +1,10 @@
 // Codex statusline MCP over stdio. No Claude Code process or transcript required.
 import { createInterface } from 'node:readline';
 import { createConnection } from 'node:net';
-import { isAbsolute } from 'node:path';
-import { createProbes } from '../collector.mjs';
+import { basename, isAbsolute } from 'node:path';
+import { createProbes, runGit } from '../collector.mjs';
 import { getGitStatus } from '../src/git.ts';
+import { companion } from './window.mjs';
 import { render, settings } from './render.mjs';
 
 const uri = 'ui://codex-hud/footer';
@@ -27,12 +28,25 @@ function sendPanel(tree) {
   });
 }
 
+const desktop = process.platform === 'darwin' && process.argv[2] === '--window' && companion();
+const full = (panel || desktop) && settings.config.display.fullPanel;
+const metrics = full && await import('./metrics.mjs');
+
+async function probeGit(cwd) {
+  const options = settings.config.gitStatus;
+  const status = await getGitStatus(createProbes({cwd, argv:[]}), {lineDiffs:!!full && options.showFileStats});
+  if (status && full && options.showWorktree) {
+    const root = await runGit(cwd, ['rev-parse', '--show-toplevel'], 1000).catch(() => '');
+    status.worktree = basename(root.trim());
+  }
+  return status;
+}
+
 let lastGit;
 async function gitFor(cwd) {
   if (!settings.config.gitStatus.enabled || typeof cwd !== 'string' || !isAbsolute(cwd)) return null;
   if (lastGit?.cwd !== cwd || Date.now() - lastGit.start >= 3000) {
-    const ask = createProbes({ cwd, argv: [] });
-    lastGit = { cwd, start: Date.now(), result: getGitStatus(ask).catch(() => null) };
+    lastGit = { cwd, start: Date.now(), result: probeGit(cwd).catch(() => null) };
   }
   const status = await lastGit.result;
   return status && { ...status, branch: status.branch.slice(0, 96) };
@@ -55,9 +69,15 @@ async function respond(method, params = {}) {
       const state = params._meta?.['com.openai/codex-statusline-state'];
       const git = await gitFor(state?.thread?.workspace?.cwd);
       const now = Date.now();
-      let tree = panel && render(state, git, now, settings.config, true);
-      if (tree && await sendPanel(tree)) tree = null;
-      else tree = render(state, git, now);
+      const expanded = (panel || desktop) && render(state, git, now, settings.config, panel ? 'inline' : true,
+        full ? metrics.currentMetrics(state?.thread?.id, now) : undefined);
+      let tree = null;
+      if (!panel || !expanded || !await sendPanel(expanded)) {
+        tree = render(state, git, now);
+        if (desktop && tree && desktop.update(expanded)) {
+          tree.children = tree.children.slice(0, 3);
+        }
+      }
       return { contents: [{ uri, mimeType: resource.mimeType, text: JSON.stringify(tree) }] };
     }
     default: throw { code: -32601, message: 'Method not found' };
@@ -79,3 +99,5 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   }
   process.stdout.write(JSON.stringify(reply) + '\n');
 }
+
+if (desktop) desktop.close();

@@ -5,3 +5,5 @@ codex/.smoke-*/
 *.tsbuildinfo
 .env*
 .DS_Store
+
+codex/hud-window

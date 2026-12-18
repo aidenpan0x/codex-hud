@@ -123,3 +123,108 @@ test('panel splits the quotas, keeps all six rows and does not invent data', asy
   assert.doesNotMatch(terminalText(render(sample), false), /\x1b/);
   assert.match(terminalText(render(sample), true), /\x1b\[38;2;/);
 });
+
+test('full panel separates data, computes cache hits and pace, and preserves missing values', () => {
+  const opts = structuredClone(config);
+  Object.assign(opts.display, {fullPanel:true, showCacheHitRate:true, showPromptCache:true,
+    showTools:true, showDuration:true, showSpeed:true, showAgents:true, showMcp:true, usagePace:true});
+  const state = structuredClone(sample);
+  const now = 18000000;
+  state.account.rate_limits[0].primary_limit.resets_at = (now + 3600000) / 1000;
+  const stats = {started:0, elapsed:10000, turns:3, agents:2, counts:{commandExecution:4,mcpToolCall:3}};
+  const out = plain(render(state, null, now, opts, true, stats));
+  assert.match(out, /Cache .*read 70,000 .*write 0 .*other 9,400 .*hit 88.2%/);
+  assert.match(out, /5h .*25.00%\/h/);
+  assert.match(out, /Turns .*avg 37.1 out\/s/);
+  assert.match(out, /Tools .*shell 4/);
+  assert.match(out, /Agents .*spawned 2/);
+  assert.match(out, /MCP .*calls 3/);
+  assert.match(out, /Access .*FS restricted .*net enabled/);
+  assert.match(out, /Review .*on-request .*reviewer user/);
+  assert.doesNotMatch(out, /undefined|NaN|Infinity/);
+  state.thread.usage.total.total_input_tokens = 0;
+  assert.match(plain(render(state, null, now, opts, true)), /hit —/);
+  assert.equal(render(state, null, now, opts).children.length, 5);
+});
+
+test('metadata queries stay within one thread and work without message payloads', async () => {
+  const {threadMetrics} = await import('../codex/metrics.mjs');
+  const {DatabaseSync} = await import('node:sqlite');
+  const {mkdtempSync, rmSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'hud-events-'));
+  try {
+    const id = '00000000-0000-0000-0000-000000000001';
+    const db = new DatabaseSync(join(dir, 'thread_history_1.sqlite'));
+    db.exec(`CREATE TABLE thread_turns(thread_id, status, started_at, completed_at, duration_ms);
+      CREATE TABLE thread_items(thread_id, item_type);
+      INSERT INTO thread_turns VALUES ('${id}', 'completed', 1, 3, 2000), ('other','completed',0,42,42000);
+      INSERT INTO thread_items VALUES ('${id}', 'commandExecution'), ('other', 'commandExecution');`);
+    db.close();
+    const stats = threadMetrics(id, dir);
+    assert.equal(stats.elapsed, 2000);
+    assert.equal(stats.counts.commandExecution, 1);
+    assert.equal(stats.finished, 3);
+    assert.equal(threadMetrics('00000000-0000-0000-0000-000000000002', dir).counts, undefined);
+  } finally { rmSync(dir, {recursive:true,force:true}); }
+});
+
+test('small panels wrap wide text and let every row be paged into view', async () => {
+  const {wrapRow, panelPage} = await import('../codex/terminal.mjs');
+  assert.deepEqual(wrapRow('项目排版', 6), ['项目排', '  版']);
+  const rows = ['a','b','c','d','e'];
+  assert.deepEqual(panelPage(rows, 3, 1).slice(0,-1), ['c','d']);
+  assert.deepEqual(panelPage(rows, 3, 2).slice(0,-1), ['d','e']);
+  assert.equal(panelPage(rows, 3, 3)[0], 'a');
+  assert.deepEqual(panelPage(rows, 6, 2), rows);
+});
+
+test('inline HUD shows one summary above packed details, with no empty rows', async () => {
+  const {panelLayout, panelPage} = await import('../codex/terminal.mjs');
+  const {stripVTControlCharacters} = await import('node:util');
+  const opts = structuredClone(config);
+  Object.assign(opts.display, {fullPanel:true, showCacheHitRate:true, showPromptCache:true,
+    showTools:true, showDuration:true, showSpeed:true, showAgents:true, showMcp:true,
+    showSkills:true, showTodos:true, usagePace:true});
+  const state = structuredClone(sample);
+  state.account.rate_limits[0].primary_limit.resets_at = 21600;
+  const tree = render(state, null, 18000000, opts, 'inline');
+  const {lines, summary} = panelLayout(tree, 180, false);
+  assert.equal(summary, 3);
+  assert.deepEqual(lines.slice(0,3).map(s => s.split(/\s+/)[1]), ['Model','Project','Usage']);
+  assert.match(lines[2], /5h .*0% .*25.00%\/h .*Weekly .*81% left/);
+  assert.match(lines[3], /Git .*Context /);
+  assert.match(lines[4], /Tokens .*Cache /);
+  for (const title of ['Model','Project','5h','Weekly','Context','Thread','Cost']) {
+    assert.equal(lines.join('\n').split(' ' + title + ' ').length, 2, title);
+  }
+  const narrow = panelLayout(tree, 60, true);
+  assert.ok(narrow.lines.length > lines.length);
+  assert.match(stripVTControlCharacters(narrow.lines[narrow.summary-1]), /Weekly .*81%/);
+  for (const line of narrow.lines) {
+    const s = stripVTControlCharacters(line);
+    assert.ok(s.trim() && s.length <= 60, s);
+  }
+  for (let i = 0; i < 5; i++) {
+    const page = panelPage(narrow.lines, 10, i, narrow.summary);
+    assert.deepEqual(page.slice(0,narrow.summary), narrow.lines.slice(0,narrow.summary));
+    assert.equal(page.length, 10);
+  }
+  const empty = panelLayout(render({thread:{}}, null, 0, opts, 'inline'), 120, false);
+  assert.match(empty.lines.join('\n'), /Usage +5h — .*Weekly —/);
+  assert.ok(empty.lines.every(line => line.trim()));
+});
+
+test('macOS window receives only display fields and correctly oriented meters', async () => {
+  const {windowRows} = await import('../codex/window.mjs');
+  const opts = structuredClone(config);
+  opts.display.fullPanel = true;
+  const data = structuredClone(sample);
+  data.thread.privateField = 'do-not-export';
+  const rows = windowRows(render(data, null, 0, opts, true));
+  assert.deepEqual(rows.filter(row => row.meter != null).map(row => [row.title, row.meter]),
+    [['Context', 3], ['5h', 0], ['Weekly', 81]]);
+  assert.ok(rows.find(row => row.title === 'Project').values.includes('/workspace/demo'));
+  assert.doesNotMatch(JSON.stringify(rows), /do-not-export|[█░]|\\u001b/);
+});

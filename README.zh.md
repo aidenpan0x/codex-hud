@@ -34,16 +34,45 @@ codex mcp add codex-hud -- "$(command -v node)" "$PWD/codex/server.mjs"
 
 恢复原状态栏时选择 **Default status line**。如需移除服务，执行 `codex mcp remove codex-hud`。
 
-## 六行独立面板
+## macOS 独立窗口
 
-Codex CLI 0.179.0 的内置底栏最多容纳四行，快捷键提示也会占用空间。要让模型、项目、上下文、5 小时额度、周额度和会话各占一行，在安装了 tmux 的终端中运行以下命令。终端至少需要 16 行。
+希望直接运行 `codex` 并自动打开完整信息窗口时，在仓库根目录运行 `npm run build:window`（需要 Xcode 命令行工具）。在现有的 `[mcp_servers.codex-hud]` 配置中，将 `"--window"` 追加到 `args` 数组的脚本路径之后。在 `codex/local.json` 中启用下方的 `display.fullPanel` 及需要的指标。
+
+一个新启动的状态栏服务收到第一份会话快照后，自动打开 Codex HUD。终端保留前三行。点击菜单栏终端图标可隐藏或重新显示窗口。超过 15 秒没有收到快照会标记为 Paused。服务退出后窗口随之关闭。窗口只通过本地管道接收已排版的显示字段，无需 tmux。移除 `"--window"` 即可停用。
+
+## 终端内的紧凑底栏
+
+Codex CLI 0.179.0 的内置底栏最多容纳四行，快捷键提示也会占用空间。在安装了 tmux 的终端中使用下方启动器，所有 HUD 信息都会显示在输入区下方。启动器会自动指定状态栏服务，面板接收成功后，Codex 原生状态栏不再重复显示 HUD。无需启用 `--window` 或手动选择 `/statusline`。终端至少需要 16 行。
 
 ```sh
 ./codex/codex-hud.mjs
 ./codex/codex-hud.mjs resume --last
 ```
 
-启动器使用独立的 tmux 服务和 `codex --no-daemon`，通过本次运行专用的 Unix 套接字传递显示内容。退出时会关闭面板。普通 `codex` 命令和现有 tmux 会话保持原样。缺少上下文或额度数据时显示 `—`。每项只占一行，过长的内容会在右边界裁掉。运行 `npm run preview -- --panel` 可预览模拟数据。
+启动器使用独立的 tmux 服务和 `codex --no-daemon`，通过本次运行专用的 Unix 套接字传递显示内容。退出时会关闭面板。普通 `codex` 命令和现有 tmux 会话保持原样。缺少上下文或额度数据时显示 `—`。长行会自动换行。屏幕放不下时，按 F8 翻页。运行 `npm run preview -- --panel` 可预览模拟数据。
+
+### 全信息模式
+
+模型、项目和额度依次显示在顶部。5 小时和周额度共用一行，宽度不足时分行。下方的 Git 与上下文、Token 与缓存、权限与审批等详情按宽度并排，行间不留空行。按 F8 翻页时，空间足够就保留顶部摘要。运行 `npm run preview -- --inline` 可预览紧凑布局。
+
+在 `codex/local.json` 中设置以下选项，重新运行启动器。设 `fullPanel` 为 `false` 可恢复六行布局。
+
+```json
+{
+  "gitStatus": { "showWorktree": true },
+  "display": {
+    "fullPanel": true, "showAuth": true, "usagePace": true,
+    "showPromptCache": true, "showCacheHitRate": true,
+    "showDuration": true, "showSpeed": true, "showSessionStartDate": true,
+    "showLastResponseAt": true, "showCompactions": true, "showTools": true,
+    "showAgents": true, "showMcp": true, "showSkills": true, "showTodos": true
+  }
+}
+```
+
+面板根据实际行数调整高度。缓存命中率为缓存读取量除以总输入量。额度速度为当前窗口每小时平均消耗的百分点。输出速度按各轮耗时之和计算，含工具等待时间。费用只显示 Codex 提供的本次会话金额和积分。没有可靠的日、周费用或技能调用数据时，不做推算。开启 `showAuth` 会显示快照提供的工作区标题。
+
+全信息模式还会以只读方式查询本机 Codex SQLite 数据库，按当前会话 ID 获取时间、事件类型计数、子代理数量和目标状态。事件统计取决于本机版本记录的事件类型。无需读取消息正文、工具参数或输出。缺少数据时显示 `—`。
 
 ## 自定义
 
@@ -57,7 +86,7 @@ Codex CLI 0.179.0 的内置底栏最多容纳四行，快捷键提示也会占�
 }
 ```
 
-服务只展示当前快照可用的字段，按 300 分钟和 10080 分钟识别额度窗口。Git 状态在会话目录内查询，缓存 3 秒，可设置 `gitStatus.enabled` 为 `false` 关闭。服务不读取聊天记录，也不保存账号信息。
+默认模式展示当前快照可用的字段，按 300 分钟和 10080 分钟识别额度窗口。Git 状态在会话目录内查询，缓存 3 秒，可设置 `gitStatus.enabled` 为 `false` 关闭。服务不读取聊天正文，也不保存账号信息。
 
 ## 测试与来源
 

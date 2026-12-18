@@ -137,6 +137,7 @@ export interface HudConfig {
     showConflicts: boolean;
   };
   display: {
+    fullPanel: boolean;
     showModel: boolean;
     showProject: boolean;
     showLaunchDir: boolean;
@@ -251,6 +252,7 @@ export const DEFAULT_CONFIG: HudConfig = {
     showConflicts: true,
   },
   display: {
+    fullPanel: false,
     showModel: true,
     showProject: true,
     showLaunchDir: false,

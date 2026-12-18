@@ -34,16 +34,30 @@ Start a new Codex conversation. Open `/statusline`, select **Choose a status lin
 
 To switch back, select **Default status line** in the same menu. To remove the registration, run `codex mcp remove codex-hud`.
 
-## Six-row panel
+## Native macOS window
 
-Codex CLI 0.179.0 limits its fullscreen footer to four rows including hints. With tmux installed and at least 16 terminal rows, run either command below to give the model, project, context, five-hour quota, weekly quota and session one row each.
+To keep launching with `codex`, run `npm run build:window` from the checkout with Xcode command line tools installed. Append `"--window"` after the script path in the existing `[mcp_servers.codex-hud]` args array. Enable `display.fullPanel` and the desired metrics in `codex/local.json` as described below.
+
+A newly started provider opens the companion on the first snapshot and keeps the first three rows in the terminal. Click the terminal icon in the menu bar to hide or reopen the window. The window shows Paused after 15 seconds without updates and exits with the provider. Only rendered fields pass through its local pipe. Remove `"--window"` to disable it. This mode does not require tmux.
+
+## Compact terminal footer
+
+Codex CLI 0.179.0 limits its fullscreen footer to four rows including hints. With tmux installed and at least 16 terminal rows, run either command below to show the HUD directly below the input area. The launcher selects the provider and suppresses duplicate native rows when the panel receives the HUD. This mode needs neither `--window` nor manual selection via `/statusline`.
 
 ```sh
 ./codex/codex-hud.mjs
 ./codex/codex-hud.mjs resume --last
 ```
 
-The launcher starts a private tmux server and runs `codex --no-daemon`. Rendered content travels over a per-launch Unix socket. Exiting closes the panel. The regular `codex` command and existing tmux sessions are unchanged. Missing context and quota data appear as `—`. Long fields clip at the right edge to keep each row independent. Use `npm run preview -- --panel` to preview sample data.
+The launcher starts a private tmux server and runs `codex --no-daemon`. Rendered content travels over a per-launch Unix socket. Exiting closes the panel. The regular `codex` command and existing tmux sessions are unchanged. Missing context and quota data appear as `—`. Long fields wrap. Press F8 to cycle through pages when space is limited. Use `npm run preview -- --panel` to preview sample data.
+
+### Full panel
+
+Model, project and usage stay at the top. The two quotas share a row when space permits. Related details sit side by side below them, with no empty rows. F8 keeps the summary visible when there is room. Preview this layout with `npm run preview -- --inline`.
+
+Set `display.fullPanel` to `true` in `codex/local.json` and relaunch. See the [full example](README.zh.md#全信息模式) for individual display switches. Set it to `false` to restore six rows. The panel grows to fit the content. Cache hit rate divides cache reads by total input. Quota pace measures percentage points consumed per hour in each window. Average output speed includes tool time. Codex supplies session costs and credits when available. The panel does not estimate daily or weekly costs. Enabling `showAuth` shows the workspace headline if provided.
+
+Full mode queries local Codex SQLite metadata in read-only mode for the current thread's timing, event counts, subagent count and goal status. Counts cover recorded events only. No message text, tool arguments or outputs are selected. Unavailable metrics appear as `—`.
 
 ## Configuration
 

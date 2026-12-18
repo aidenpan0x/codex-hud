@@ -1,26 +1,45 @@
 // A private socket carries only the rendered UI for this invocation.
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:net';
-import { terminalText } from './terminal.mjs';
+import { panelLayout, panelPage } from './terminal.mjs';
 
-let rows = ['Codex HUD …'];
+let tree, previous, pending;
+let page = 0, summary = 0, lines = ['Codex HUD …'];
 function paint() {
-  // Address each line independently. Long titles cannot scroll other rows away.
+  const visible = panelPage(lines, process.stdout.rows, page, summary);
   let frame = '\x1b[?25l\x1b[?7l\x1b[H\x1b[2J';
-  for (const [index, row] of rows.slice(0, process.stdout.rows).entries()) {
+  for (const [index, row] of visible.entries()) {
     frame += '\x1b[' + (index + 1) + ';1H' + row;
   }
   process.stdout.write(frame);
 }
-// tmux redistributes space between panes when its client is resized.
-let pending;
-process.stdout.on('resize', () => {
-  paint();
+function fit() {
   clearTimeout(pending);
-  if (process.stdout.rows !== 6 && process.env.TMUX_PANE) {
-    pending = setTimeout(() => execFile('tmux', ['resize-pane', '-t', process.env.TMUX_PANE, '-y', '6']), 80);
-  }
-});
+  if (!process.env.TMUX_PANE) return;
+  pending = setTimeout(() => {
+    const target = ['-t', process.env.TMUX_PANE];
+    execFile('tmux', ['display-message', '-p', ...target, '#{window_height}'], (err, value) => {
+      if (err || !Number(value)) return;
+      // Reserve nine lines for Codex plus one pane divider.
+      const height = Math.min(lines.length, Math.max(2, Number(value) - 10));
+      if (height !== process.stdout.rows) execFile('tmux', ['resize-pane', ...target, '-y', String(height)]);
+      if (height >= lines.length) page = 0;
+    });
+  }, 70);
+}
+function layout(resized = false) {
+  const last = lines.length;
+  if (tree) ({lines, summary} = panelLayout(tree, process.stdout.columns));
+  if (resized || lines.length !== last) fit();
+  paint();
+}
+process.stdout.on('resize', () => layout(true));
+if (process.stdin.isTTY) {
+  process.stdin.setRawMode(true);
+  process.stdin.on('data', data => {
+    if (data.toString() === 'n') { page++; paint(); }
+  });
+}
 paint();
 createServer(client => {
   let json = '';
@@ -32,10 +51,12 @@ createServer(client => {
   });
   client.on('end', () => {
     try {
-      const next = terminalText(JSON.parse(json)).split('\n');
-      if (next.join('\n') === rows.join('\n')) return;
-      rows = next;
-      paint();
+      if (json === previous) return;
+      const next = JSON.parse(json);
+      if (next?.type !== 'col' || !next.children?.length) return;
+      tree = next;
+      previous = json;
+      layout();
     } catch { client.destroy(); }
   });
 }).listen(process.argv[2]);

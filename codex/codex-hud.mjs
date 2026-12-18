@@ -29,9 +29,10 @@ try {
   run('new-session', '-d', '-s', 'hud', '-x', String(process.stdout.columns), '-y', String(process.stdout.rows),
     process.execPath, file('panel.mjs'), socket);
   run('set-option', 'status', 'off', ';', 'set-option', 'prefix', 'None', ';',
+    'bind-key', '-n', 'F8', 'send-keys', '-t', '%0', 'n', ';',
     'set-hook', 'pane-exited', 'kill-session -t hud', ';',
     'split-window', '-b', '-v', '-c', process.cwd(), 'codex', '--no-daemon', ...overrides, ...process.argv.slice(2), ';',
-    'resize-pane', '-t', '%0', '-y', '6');
+    'resize-pane', '-t', '%0', '-y', '1');
   run('attach-session', '-t', 'hud');
 } catch (error) {
   console.error('Codex HUD:', error.message);
