@@ -74,8 +74,13 @@ cd "$HOME/.local/share/codex-hud"
 | `display.timeFormat` | `both` 同时显示重置倒计时和具体时间，`relative` 只显示倒计时 |
 | `display.showPromptCache`、`display.showCacheHitRate` | 分别控制缓存用量和命中率 |
 | `display.showTools`、`display.showMcp`、`display.showSkills` | 分别控制工具、MCP 和技能统计 |
-| `display.showAuth` | 在快照提供时显示工作区标题。分享终端前可设为 `false` |
+| `display.showAuth` | 显示可用的工作区标题。设为 `false` 可同时隐藏标题和登录账号 |
+| `display.showAuthUser` | 开启 `showAuth` 后，在 Project 行显示登录账号。默认关闭 |
+| `display.authUserFullEmail` | 显示邮箱域名。默认只显示 `@` 前的用户名 |
+| `display.authUserLength` | 账号标签默认最多显示 8 个字符，`0` 表示不截断 |
 | `gitStatus.enabled` | 设为 `false` 可关闭 Git 查询 |
+
+如需显示完整邮箱，请在 `display` 下将 `showAuth`、`showAuthUser`、`authUserFullEmail` 设为 `true`，将 `authUserLength` 设为 `0`。邮箱会出现在终端和截图里。启用后，HUD 从本机 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）中的 ChatGPT 身份令牌读取邮箱，每次刷新时检查账号变化。使用 API 密钥登录或无法读取邮箱时，账号标签会隐藏。HUD 不显示令牌。
 
 在仓库根目录运行 `npm run preview -- --panel`，用[模拟数据](codex/sample.json)预览当前配置。`npm run preview -- --inline` 会临时启用完整布局，不会写入配置文件。
 

@@ -27,6 +27,9 @@
     "showWeeklyCost": true,
     "showSessionStartDate": true,
     "showLastResponseAt": true,
-    "showAuth": true
+    "showAuth": true,
+    "showAuthUser": false,
+    "authUserFullEmail": false,
+    "authUserLength": 8
   }
 }

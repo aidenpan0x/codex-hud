@@ -74,8 +74,13 @@ With the installation path above, edit `~/.local/share/codex-hud/codex/local.jso
 | `display.timeFormat` | `both` shows the countdown and reset time. `relative` shows only the countdown |
 | `display.showPromptCache`, `display.showCacheHitRate` | Toggle cache usage and hit rate separately |
 | `display.showTools`, `display.showMcp`, `display.showSkills` | Toggle tool, MCP and skill counts separately |
-| `display.showAuth` | Show the workspace headline when available. Set to `false` before sharing your screen to hide it |
+| `display.showAuth` | Show the workspace headline when available. Set to `false` to hide both the headline and account label |
+| `display.showAuthUser` | With `showAuth` enabled, add the signed-in user to Project. Off by default |
+| `display.authUserFullEmail` | Include the email domain. The default shows only the part before `@` |
+| `display.authUserLength` | Limit the label to 8 characters by default. Set to `0` to show it in full |
 | `gitStatus.enabled` | Set to `false` to disable Git queries |
+
+To display the full email, set `showAuth`, `showAuthUser` and `authUserFullEmail` to `true` and `authUserLength` to `0` under `display`. The address will be visible in the terminal and screenshots. When enabled, the HUD reads the email claim from the local ChatGPT ID token in `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). It checks for account changes on each refresh. API key logins and sessions without a readable email have no label. The HUD never renders tokens.
 
 From the checkout, run `npm run preview -- --panel` to preview your settings with [sample data](codex/sample.json). Use `npm run preview -- --inline` to force the full layout for that preview without editing the file.
 

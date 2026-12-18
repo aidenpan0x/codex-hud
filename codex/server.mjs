@@ -4,6 +4,7 @@ import { createConnection } from 'node:net';
 import { basename, isAbsolute } from 'node:path';
 import { createProbes, runGit } from '../collector.mjs';
 import { getGitStatus } from '../src/git.ts';
+import { accountLabel } from './account.mjs';
 import { companion } from './window.mjs';
 import { render, settings } from './render.mjs';
 
@@ -69,11 +70,14 @@ async function respond(method, params = {}) {
       const state = params._meta?.['com.openai/codex-statusline-state'];
       const git = await gitFor(state?.thread?.workspace?.cwd);
       const now = Date.now();
-      const expanded = (panel || desktop) && render(state, git, now, settings.config, panel ? 'inline' : true,
-        full ? metrics.currentMetrics(state?.thread?.id, now) : undefined);
+      const data = {
+        ...(full && metrics.currentMetrics(state?.thread?.id, now)),
+        accountLabel: state?.thread && accountLabel(settings.config.display),
+      };
+      const expanded = (panel || desktop) && render(state, git, now, settings.config, panel ? 'inline' : true, data);
       let tree = null;
       if (!panel || !expanded || !await sendPanel(expanded)) {
-        tree = render(state, git, now);
+        tree = render(state, git, now, settings.config, false, data);
         if (desktop && tree && desktop.update(expanded)) {
           tree.children = tree.children.slice(0, 3);
         }
