@@ -67,6 +67,17 @@ test('upstream colour bands, Git and toggles apply to Codex', () => {
   assert.doesNotMatch(s, /Refine|Context .*░/);
 });
 
+test('protected branches show the branch name and dirty marker without sirens', () => {
+  const opts = structuredClone(config);
+  opts.gitStatus.protectedBranches = ['main'];
+  opts.display.fullPanel = true;
+  for (const panel of [false, 'inline']) {
+    const git = {branch:'main', isDirty:true, ahead:1, behind:2};
+    assert.match(plain(render(sample, git, 0, opts, panel)), /git:\(main\* ↑1 ↓2\)/);
+    assert.match(plain(render(sample, {...git, isDirty:false}, 0, opts, panel)), /git:\(main ↑1 ↓2\)/);
+  }
+});
+
 test('sanitizes control sequences and bounds UI even for very long titles', () => {
   const state = structuredClone(sample);
   state.thread.name = '\x1b[31mhello\x1b[0m\n\u202e' + '长'.repeat(40000);

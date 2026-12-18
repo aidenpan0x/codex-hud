@@ -30,7 +30,7 @@ export function vcsPart(f: Frame, layout: Layout): string | null {
   const dirty = (isJj ? jj.showDirty : git.showDirty) && status.isDirty;
   const label = `${sanitizeDisplayText(status.branch)}${dirty ? '*' : ''}`;
   const flagged = !isJj && (git.protectedBranches ?? []).includes(status.branch);
-  const branch = safeHyperlink(isJj ? undefined : status.branchUrl, flagged ? critical(`🚨${label}🚨`, colors) : gitBranch(label, colors));
+  const branch = safeHyperlink(isJj ? undefined : status.branchUrl, flagged ? critical(label, colors) : gitBranch(label, colors));
   const inner = [branch];
 
   if (!isJj && git.showAheadBehind) {
