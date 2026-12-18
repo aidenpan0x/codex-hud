@@ -1,0 +1,20 @@
+{
+  "app": {"cli_version":"0.179.0","display_mode":"standard","ui_extensions_version":1},
+  "config": {"statusline_items":[]},
+  "thread": {
+    "id": "fixture-a", "name": "Refine the footer",
+    "agent": {"state":"working"},
+    "model": {"display_name":"GPT-Demo","provider":"openai","access_program":"standard","reasoning_level":"high","service_tier_display_name":"Standard"},
+    "workspace": {"cwd":"/workspace/demo"},
+    "permissions": {"type":"managed","display_name":"Custom permissions","file_system":{"type":"restricted"},"network":"enabled"},
+    "approval": {"policy":"on-request","reviewer":"user"},
+    "usage": {
+      "context":{"used_tokens":9390,"context_window_size":258000,"used_percentage":3},
+      "total":{"total_input_tokens":79400,"output_tokens":371,"cache_read_input_tokens":70000,"cache_write_input_tokens":0,"other_input_tokens":9400}
+    }
+  },
+  "account": {"rate_limits":[{"limit_id":"codex","limit_name":null,
+    "primary_limit":{"used_percent":100,"window_minutes":300,"resets_at":null},
+    "secondary_limit":{"used_percent":19,"window_minutes":10080,"resets_at":null}
+  }]}
+}

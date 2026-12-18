@@ -1,0 +1,7 @@
+node_modules/
+codex/local.json
+codex/.smoke-*/
+*.log
+*.tsbuildinfo
+.env*
+.DS_Store

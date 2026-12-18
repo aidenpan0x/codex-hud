@@ -1,0 +1,18 @@
+{
+  "pathLevels": "full",
+  "gitStatus": {
+    "enabled": true, "showDirty": true, "showAheadBehind": true,
+    "showFileStats": true, "branchOverflow": "wrap"
+  },
+  "display": {
+    "showEffortLevel": true, "showSessionName": true, "showCost": true,
+    "showContextBar": true, "contextValue": "both", "showSessionTokens": true,
+    "showUsage": true, "usageBarEnabled": true, "usageValue": "remaining",
+    "timeFormat": "relative", "showResetLabel": true
+  },
+  "colors": {
+    "model": "#F5D58B", "project": "#99D9A0", "gitBranch": "#B6B1FF",
+    "context": "#67D4E5", "usage": "#83D6A7", "warning": "#F8BC66",
+    "usageWarning": "#F8BC66", "critical": "#FF8396", "label": "#94ADBA"
+  }
+}

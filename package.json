@@ -1,0 +1,42 @@
+{
+  "name": "codex-hud",
+  "version": "0.1.0",
+  "description": "A multi-line status line for Codex CLI with Git status, context usage and rate limits.",
+  "type": "module",
+  "main": "codex/server.mjs",
+  "files": [
+    "codex/*.mjs",
+    "codex/config.json",
+    "codex/sample.json",
+    "src/",
+    "collector.mjs"
+  ],
+  "scripts": {
+    "start": "node codex/server.mjs",
+    "preview": "node codex/preview.mjs",
+    "codex:preview": "node codex/preview.mjs",
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "test:codex": "node --test tests/codex.test.js && node codex/check-codex.mjs",
+    "typecheck": "tsc -p ."
+  },
+  "keywords": [
+    "codex",
+    "codex-cli",
+    "mcp",
+    "statusline",
+    "hud"
+  ],
+  "author": "aidenpan0x",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aidenpan0x/codex-hud.git"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}
