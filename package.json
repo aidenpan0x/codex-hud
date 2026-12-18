@@ -5,6 +5,9 @@
   "type": "module",
   "main": "codex/server.mjs",
   "files": [
+    "install.sh",
+    "codex/hud.zsh",
+    "codex/local.example.json",
     "codex/*.mjs",
     "codex/HUDWindow.swift",
     "codex/config.json",

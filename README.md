@@ -2,31 +2,48 @@
 
 [中文说明](README.zh.md) · [MIT license](LICENSE)
 
-A five-row status line for Codex CLI. It shows the active model, Git state, context use, rate limits and session details below the prompt. It runs locally as a stdio MCP server, using the status snapshot supplied by Codex.
+A compact terminal footer for Codex CLI. It shows the active model, Git state, context use, rate limits and session details below the prompt. It runs locally as a stdio MCP server, using the status snapshot supplied by Codex.
 
 ```text
 ◈ Model   [GPT-Demo ◑ high] │ Standard │ Daybreak off │ ● working
-⑂ Project /workspace/demo │ git:(main*) │ openai │ v0.179.0
-◌ Context ████████░░░░░░░░░░░░ 40% (40k/100k) used │ ↓ 79k in  ↑ 371 out
+⑂ Project /workspace/demo │ openai │ v0.179.0
 ◷ Usage   5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
-ⓘ Session Refine the footer │ Custom permissions │ on-request
+⑂ Git     git:(main*)                           ◌ Context ████████░░░░░░░░░░░░ 40% (40k/100k) used
+ⓘ Tokens  ↓ 79,400 in │ ↑ 371 out               ⓘ Cache   read 70,000 │ hit 88.2%
+ⓘ Session Refine the footer                     ⓘ Thread  demo │ standard │ UI v1
+ⓘ Access  Custom permissions                    ⓘ Review  on-request │ reviewer user
 ```
 
-Illustrative values. Codex chooses the icons and wraps fields to fit the terminal. Context measures **tokens used**. Both quota bars show **capacity remaining** by default. An exhausted five-hour limit leaves the weekly bar visible. A ↻ marks the next reset.
+Selected rows with sample values. The footer wraps fields to fit the terminal. Context measures **tokens used**. Both quota bars show **capacity remaining** by default. An exhausted five-hour limit leaves the weekly bar visible. A ↻ marks the next reset.
 
-## Quick start
+## Install the compact footer
 
-Use Node.js 22.18+ and a Codex CLI with custom status line providers. Tested with Codex CLI 0.179.0 and Node.js 26. Git is optional at runtime. No build step, extra API key or Claude Code installation is needed.
+Use Node.js 22.18+, tmux, a Codex CLI with custom status line providers and a terminal at least 16 rows tall. The following example uses zsh. Tested with Codex CLI 0.179.0 and Node.js 26. No build, extra API key or manual MCP registration is required.
 
 ```sh
-git clone https://github.com/aidenpan0x/codex-hud.git
-cd codex-hud
+git clone https://github.com/aidenpan0x/codex-hud.git "$HOME/.local/share/codex-hud"
+cd "$HOME/.local/share/codex-hud"
+./install.sh --zsh
+```
+
+**Open a new terminal tab**, enter your project and run `codex`. Restarting Codex in an existing tab leaves the old shell configuration in memory. In that tab, run `~/.local/bin/codex-hud` directly or run `source ./codex/hud.zsh` from the checkout before starting `codex`.
+
+The [installer](install.sh) makes the following changes.
+
+- Copies the [full configuration example](codex/local.example.json) to `codex/local.json` with `display.fullPanel` enabled. It preserves existing settings. If you see only six rows, check that option.
+- Links `~/.local/bin/codex-hud` to `codex/codex-hud.mjs` in this checkout. Keep the checkout in place. The installer stops if a different file or link occupies that path.
+- With `--zsh`, backs up an existing `~/.zshrc` (respecting `ZDOTDIR`) and appends the [zsh function](codex/hud.zsh) once. Interactive `codex`, `codex resume` and `codex fork` use the footer. Other calls such as `codex exec` use the original CLI. Existing aliases and functions named `codex` take precedence.
+
+For other shells or to leave shell configuration untouched, run `./install.sh` and launch with `~/.local/bin/codex-hud`. Use `codex-hud` if `~/.local/bin` is on your `PATH`. Both options leave `~/.codex/config.toml` untouched. If switching from the macOS companion, remove `--window` from the old MCP arguments to disable it.
+
+Update with `git pull --ff-only` in the checkout. To uninstall, remove the block from `# Codex HUD:` through `# End Codex HUD` in your zsh configuration and the symlink created by the installer. Open a new tab. You can keep your local settings.
+
+## Optional native status line
+
+To use only the built-in Codex footer, run these commands from the checkout. This mode works without tmux. If you installed the zsh function, use `command codex` to bypass it.
+
+```sh
 npm run preview
-```
-
-The preview uses [sample data](codex/sample.json). To register the provider, run this from the same directory in a POSIX shell on the host running Codex.
-
-```sh
 codex mcp add codex-hud -- "$(command -v node)" "$PWD/codex/server.mjs"
 ```
 
@@ -49,13 +66,13 @@ Codex CLI 0.179.0 limits its fullscreen footer to four rows including hints. Wit
 ./codex/codex-hud.mjs resume --last
 ```
 
-The launcher starts a private tmux server and runs `codex --no-daemon`. Rendered content travels over a per-launch Unix socket. Exiting closes the panel. The regular `codex` command and existing tmux sessions are unchanged. Missing context and quota data appear as `—`. Long fields wrap. Press F8 to cycle through pages when space is limited. Use `npm run preview -- --panel` to preview sample data.
+The launcher starts a private tmux server and runs `codex --no-daemon`. Rendered content travels over a per-launch Unix socket. Exiting closes the panel. Existing tmux sessions are unchanged. Missing context and quota data appear as `—`. Long fields wrap. Press F8 to cycle through pages when space is limited. Use `npm run preview -- --panel` to preview sample data.
 
 ### Full panel
 
 Model, project and usage stay at the top. The two quotas share a row when space permits. Related details sit side by side below them, with no empty rows. F8 keeps the summary visible when there is room. Preview this layout with `npm run preview -- --inline`.
 
-Set `display.fullPanel` to `true` in `codex/local.json` and relaunch. See the [full example](README.zh.md#全信息模式) for individual display switches. Set it to `false` to restore six rows. The panel grows to fit the content. Cache hit rate divides cache reads by total input. Quota pace measures percentage points consumed per hour in each window. Average output speed includes tool time. Codex supplies session costs and credits when available. The panel does not estimate daily or weekly costs. Enabling `showAuth` shows the workspace headline if provided.
+Set `display.fullPanel` to `true` in `codex/local.json` and relaunch. See the [full example](codex/local.example.json) for individual display switches. Set it to `false` to restore six rows. The panel grows to fit the content. Cache hit rate divides cache reads by total input. Quota pace measures percentage points consumed per hour in each window. Average output speed includes tool time. Codex supplies session costs and credits when available. The panel does not estimate daily or weekly costs. Enabling `showAuth` shows the workspace headline if provided.
 
 Full mode queries local Codex SQLite metadata in read-only mode for the current thread's timing, event counts, subagent count and goal status. Counts cover recorded events only. No message text, tool arguments or outputs are selected. Unavailable metrics appear as `—`.
 

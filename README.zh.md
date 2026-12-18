@@ -2,31 +2,48 @@
 
 [English](README.md) · [MIT 许可证](LICENSE)
 
-Codex CLI 的五行彩色状态栏。通过本地 MCP 服务接收当前会话快照，展示模型、项目、上下文、额度和会话信息。
+Codex CLI 的彩色状态栏，支持在输入区下方紧凑显示完整会话信息。通过本地 MCP 服务接收当前会话快照，展示模型、项目、上下文、额度和会话信息。
 
 ```text
 ◈ Model   [GPT-Demo ◑ high] │ Standard │ Daybreak off │ ● working
-⑂ Project /workspace/demo │ git:(main*) │ openai │ v0.179.0
-◌ Context ████████░░░░░░░░░░░░ 40% (40k/100k) used │ ↓ 79k in  ↑ 371 out
+⑂ Project /workspace/demo │ openai │ v0.179.0
 ◷ Usage   5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
-ⓘ Session Refine the footer │ Custom permissions │ on-request
+⑂ Git     git:(main*)                           ◌ Context ████████░░░░░░░░░░░░ 40% (40k/100k) used
+ⓘ Tokens  ↓ 79,400 in │ ↑ 371 out               ⓘ Cache   read 70,000 │ hit 88.2%
+ⓘ Session Refine the footer                     ⓘ Thread  demo │ standard │ UI v1
+ⓘ Access  Custom permissions                    ⓘ Review  on-request │ reviewer user
 ```
 
-以上为示例。上下文条默认显示**已用比例**，两条额度显示**剩余比例**。5 小时额度耗尽后，仍然能看到周额度。↻ 表示距离重置的时间。实际图标和换行由 Codex 决定。
+以上为部分示例行。上下文条默认显示**已用比例**，两条额度显示**剩余比例**。5 小时额度耗尽后，仍然能看到周额度。↻ 表示距离重置的时间。底栏根据终端宽度自动换行。
 
-## 安装
+## 一键安装紧凑底栏
 
-需要 Node.js 22.18 或更高版本，以及支持自定义状态栏的 Codex CLI。已在 Codex CLI 0.179.0 和 Node.js 26 上验证接口。无需编译、安装 Claude Code 或额外提供 API 密钥。
+需要 Node.js 22.18+、tmux、支持自定义状态栏的 Codex CLI 和至少 16 行高的终端。以下命令适用于 zsh。已在 Codex CLI 0.179.0 和 Node.js 26 上验证。无需编译、额外的 API 密钥或手动注册 MCP。
 
 ```sh
-git clone https://github.com/aidenpan0x/codex-hud.git
-cd codex-hud
+git clone https://github.com/aidenpan0x/codex-hud.git "$HOME/.local/share/codex-hud"
+cd "$HOME/.local/share/codex-hud"
+./install.sh --zsh
+```
+
+**新开一个终端标签页**，进入你的项目运行 `codex`。只重启 Codex 不会重新加载旧标签页的 zsh 配置。在当前标签页中可直接运行 `~/.local/bin/codex-hud`，或在仓库根目录执行 `source ./codex/hud.zsh` 后再运行 `codex`。
+
+[安装脚本](install.sh)会完成以下操作。
+
+- 将[完整配置模板](codex/local.example.json)复制为 `codex/local.json`，默认启用 `display.fullPanel`。已有配置会保留，如只看到六行，请检查这一项。
+- 创建 `~/.local/bin/codex-hud` 软链接，指向仓库的 `codex/codex-hud.mjs`。请保留仓库目录。已有同名文件或指向别处的链接会让安装停止。
+- 加上 `--zsh` 时，先备份已有的 `~/.zshrc`（支持 `ZDOTDIR`），再追加一次 [zsh 启动函数](codex/hud.zsh)。交互式 `codex`、`codex resume` 和 `codex fork` 会启用底栏。`codex exec` 等其他调用沿用原命令。已有的同名函数或别名优先。
+
+其他 shell 或不希望改动 zsh 配置时，运行 `./install.sh`，之后用 `~/.local/bin/codex-hud` 启动。若 `~/.local/bin` 已在 `PATH` 中，也可以直接运行 `codex-hud`。两种方式都不会改写 `~/.codex/config.toml`。从独立窗口切换过来时，可从原 MCP 参数中移除 `--window`。
+
+更新时在仓库根目录运行 `git pull --ff-only`。卸载时删除 zsh 配置中从 `# Codex HUD:` 到 `# End Codex HUD` 的代码块和安装脚本创建的软链接，然后新开标签页。可保留个人配置。
+
+## 可选的原生状态栏
+
+只使用 Codex 内置区域时，在仓库根目录执行以下命令。此模式无需 tmux。若已启用 zsh 启动函数，用 `command codex` 跳过它。
+
+```sh
 npm run preview
-```
-
-预览使用[模拟数据](codex/sample.json)。要启用状态栏，在运行 Codex 的主机上进入仓库根目录，使用 POSIX shell 执行以下命令。
-
-```sh
 codex mcp add codex-hud -- "$(command -v node)" "$PWD/codex/server.mjs"
 ```
 
@@ -49,26 +66,13 @@ Codex CLI 0.179.0 的内置底栏最多容纳四行，快捷键提示也会占�
 ./codex/codex-hud.mjs resume --last
 ```
 
-启动器使用独立的 tmux 服务和 `codex --no-daemon`，通过本次运行专用的 Unix 套接字传递显示内容。退出时会关闭面板。普通 `codex` 命令和现有 tmux 会话保持原样。缺少上下文或额度数据时显示 `—`。长行会自动换行。屏幕放不下时，按 F8 翻页。运行 `npm run preview -- --panel` 可预览模拟数据。
+启动器使用独立的 tmux 服务和 `codex --no-daemon`，通过本次运行专用的 Unix 套接字传递显示内容。退出时会关闭面板。现有 tmux 会话保持原样。缺少上下文或额度数据时显示 `—`。长行会自动换行。屏幕放不下时，按 F8 翻页。运行 `npm run preview -- --panel` 可预览模拟数据。
 
 ### 全信息模式
 
 模型、项目和额度依次显示在顶部。5 小时和周额度共用一行，宽度不足时分行。下方的 Git 与上下文、Token 与缓存、权限与审批等详情按宽度并排，行间不留空行。按 F8 翻页时，空间足够就保留顶部摘要。运行 `npm run preview -- --inline` 可预览紧凑布局。
 
-在 `codex/local.json` 中设置以下选项，重新运行启动器。设 `fullPanel` 为 `false` 可恢复六行布局。
-
-```json
-{
-  "gitStatus": { "showWorktree": true },
-  "display": {
-    "fullPanel": true, "showAuth": true, "usagePace": true,
-    "showPromptCache": true, "showCacheHitRate": true,
-    "showDuration": true, "showSpeed": true, "showSessionStartDate": true,
-    "showLastResponseAt": true, "showCompactions": true, "showTools": true,
-    "showAgents": true, "showMcp": true, "showSkills": true, "showTodos": true
-  }
-}
-```
+手动配置时，请将[完整配置模板](codex/local.example.json)中的选项合并到 `codex/local.json`，重新运行启动器。设 `display.fullPanel` 为 `false` 可恢复六行布局。
 
 面板根据实际行数调整高度。缓存命中率为缓存读取量除以总输入量。额度速度为当前窗口每小时平均消耗的百分点。输出速度按各轮耗时之和计算，含工具等待时间。费用只显示 Codex 提供的本次会话金额和积分。没有可靠的日、周费用或技能调用数据时，不做推算。开启 `showAuth` 会显示快照提供的工作区标题。
 

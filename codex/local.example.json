@@ -1,0 +1,32 @@
+{
+  "gitStatus": {
+    "protectedBranches": ["main", "master"],
+    "pushWarningThreshold": 3,
+    "pushCriticalThreshold": 10,
+    "showWorktree": true
+  },
+  "display": {
+    "fullPanel": true,
+    "usageCautionThreshold": 50,
+    "timeFormat": "both",
+    "hourCycle": "h23",
+    "showClockSeconds": true,
+    "usagePace": true,
+    "showDuration": true,
+    "showSpeed": true,
+    "showCacheHitRate": true,
+    "showPromptCache": true,
+    "showTools": true,
+    "showSkills": true,
+    "showMcp": true,
+    "showAgents": true,
+    "showAgentCount": true,
+    "showTodos": true,
+    "showCompactions": true,
+    "showDailyCost": true,
+    "showWeeklyCost": true,
+    "showSessionStartDate": true,
+    "showLastResponseAt": true,
+    "showAuth": true
+  }
+}
