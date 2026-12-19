@@ -1,0 +1,195 @@
+//! Foreground client and privacy-preserving session summaries.
+use crate::{
+    launch::{invalid, receive, send},
+    store::{State, Store, runtime_root},
+    tmux::Tmux,
+    wire::{Channel, Control, Decoder, Role},
+};
+use std::{
+    fs,
+    io::{ErrorKind, Result},
+    path::Path,
+    time::Duration,
+};
+use tokio::{
+    net::UnixStream,
+    process::{Child, Command},
+    time::timeout,
+};
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Status {
+    Available,
+    Busy,
+    Unmanaged,
+    Expired,
+}
+
+pub struct Summary {
+    pub id: String,
+    pub status: Status,
+}
+
+fn status(store: &Store) -> Result<Status> {
+    if store.load()?.state != State::Released || store.result()?.is_some() {
+        return Ok(Status::Expired);
+    }
+    let target = Tmux::recorded_upper(store)?;
+    if store.claim().is_ok() {
+        return Ok(Status::Unmanaged);
+    }
+    Ok(if target.dead {
+        Status::Expired
+    } else if target.clients > 0 || store.dir().join("reserved").exists() {
+        Status::Busy
+    } else {
+        Status::Available
+    })
+}
+
+pub fn list(root: &Path) -> Result<Vec<Summary>> {
+    let entries = match fs::read_dir(root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        other => other?,
+    };
+    let mut summaries = vec![];
+    for entry in entries {
+        let Ok(id) = entry?.file_name().into_string() else {
+            continue;
+        };
+        let Ok(store) = Store::open(root, &id) else {
+            continue;
+        };
+        summaries.push(Summary {
+            id,
+            status: status(&store).unwrap_or(Status::Expired),
+        });
+    }
+    summaries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(summaries)
+}
+
+pub async fn attach(id: &str) -> Result<i32> {
+    attach_with(&runtime_root(), id).await
+}
+
+pub async fn attach_with(root: &Path, id: &str) -> Result<i32> {
+    let store = Store::open(root, id)?;
+    if store.load()?.state != State::Released || store.result()?.is_some() {
+        return Err(invalid());
+    }
+    Tmux::recorded_upper(&store)?;
+    let control = UnixStream::connect(store.control()).await?;
+    join(&store, control).await
+}
+
+// Only stop the client we created. A retained server may still have other panes.
+async fn stop(client: &mut Child) {
+    if let Some(pid) = client.id() {
+        // SAFETY: this child is owned and has not been reaped.
+        unsafe {
+            libc::kill(pid as _, libc::SIGTERM);
+        }
+        if timeout(Duration::from_secs(1), client.wait())
+            .await
+            .is_err()
+        {
+            let _ = client.kill().await;
+        }
+    }
+}
+
+// T13 extends this branch to replace a lost manager without replaying launch.
+async fn lost(store: &Store, client: Option<&mut Child>) -> Result<i32> {
+    let saved = store.result().ok().flatten();
+    if let Some(client) = client {
+        stop(client).await;
+    }
+    if let Some(code) = saved {
+        return Ok(code);
+    }
+    eprintln!("HUD control interrupted. Session {}", store.id());
+    Ok(125)
+}
+
+/// The initial launcher already has a reservation on its inherited socket.
+/// Both callers confirm it immediately before starting the tmux client.
+pub async fn join(store: &Store, mut control: UnixStream) -> Result<i32> {
+    let mut decoder = Decoder::new(Channel::Control, Role::Supervisor);
+    if send(&mut control, Control::Attach).await.is_err() {
+        return lost(store, None).await;
+    }
+    let mut client: Option<Child> = None;
+    let mut detached = None;
+    loop {
+        let message = tokio::select! {
+            result = receive(&mut control,&mut decoder) => match result {
+                Ok(msg) => msg,
+                Err(_) => return lost(store,client.as_mut()).await,
+            },
+            _ = tokio::time::sleep(Duration::from_secs(3)), if client.is_none() => return lost(store,None).await,
+            status = async {client.as_mut().unwrap().wait().await}, if client.is_some() => {
+                client = None;
+                detached = Some(status?.success());
+                if send(&mut control,Control::ClientGone).await.is_err() {
+                    return lost(store,None).await
+                }
+                continue
+            }
+        };
+        match message {
+            Control::Grant if client.is_none() && detached.is_none() => {
+                let Ok(target) = Tmux::recorded_upper(store) else {
+                    // A fast exit may already be queued ahead of cleanup.
+                    detached = Some(false);
+                    let _ = send(&mut control, Control::ClientGone).await;
+                    continue;
+                };
+                if target.dead || target.clients != 0 {
+                    detached = Some(false);
+                    let _ = send(&mut control, Control::ClientGone).await;
+                    continue;
+                }
+                client = Some(
+                    Command::new("tmux")
+                        .env_remove("TMUX")
+                        .env_remove("TMUX_PANE")
+                        .args(["-N", "-S"])
+                        .arg(store.tmux())
+                        .args([
+                            "attach-session",
+                            "-E",
+                            "-t",
+                            &format!("{}:{}", target.session, target.window),
+                        ])
+                        .kill_on_drop(true)
+                        .spawn()?,
+                );
+            }
+            Control::Deny => return Err(ErrorKind::WouldBlock.into()),
+            Control::Detached if detached == Some(true) => {
+                eprintln!("Detached. Session {}", store.id());
+                return Ok(0);
+            }
+            Control::Detached => return Err(invalid()),
+            Control::Retained => eprintln!(
+                "Private tmux targets remain. Check {}",
+                store.tmux().display()
+            ),
+            Control::End(code) => {
+                let _ = send(&mut control, Control::Receipt).await;
+                if let Some(client) = &mut client {
+                    stop(client).await;
+                }
+                if code == 125 {
+                    eprintln!(
+                        "Session {} ended with status 125 or was interrupted.",
+                        store.id()
+                    );
+                }
+                return Ok(code.into());
+            }
+            _ => return Err(invalid()),
+        }
+    }
+}

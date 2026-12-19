@@ -240,6 +240,37 @@ impl Tmux {
         })
     }
 
+    /// Only treat the recorded upper as known. In particular a persisted pane
+    /// ID alone cannot confer permission to kill or resize another process.
+    pub(crate) fn recorded_upper(store: &crate::store::Store) -> Result<Targets> {
+        store.check_sockets()?;
+        let r = store.load()?;
+        Self {
+            identity: identity(&r.tmux)?,
+            socket: r.tmux,
+            marker: r.id,
+            session: r.session,
+            window: r.window,
+            upper: r.upper,
+            upper_pid: r.upper_pid,
+            panel: None,
+            reservation: false,
+        }
+        .inspect()
+    }
+
+    pub(crate) fn gone(&self) -> bool {
+        match identity(&self.socket) {
+            Err(e) => e.kind() == ErrorKind::NotFound,
+            Ok(key) if key == self.identity => {
+                std::os::unix::net::UnixStream::connect(&self.socket).is_err_and(|e| {
+                    matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound)
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn command(&self) -> Result<Command> {
         if identity(&self.socket)? != self.identity {
             return Err(invalid());

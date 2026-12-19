@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod ownership;
 pub mod panel;
 pub mod provider;
+pub mod session;
 pub mod store;
 pub mod supervisor;
 pub mod tmux;

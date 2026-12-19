@@ -25,5 +25,8 @@ fn main() -> std::io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    if Path::new("exit42").exists() {
+        std::process::exit(42)
+    }
     Ok(())
 }

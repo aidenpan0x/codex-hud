@@ -58,6 +58,45 @@ async fn main() -> std::io::Result<()> {
             }
             run_panel(s, socket.with_file_name("data"), Settings::default()).await
         }
+        "start" => {
+            use codex_hud_rs::{
+                entry::{Capabilities, Entry, Invocation, Provider},
+                launch::{Launch, start_with},
+                session,
+                store::Store,
+            };
+            let helper = env::current_exe()?;
+            let launch = start_with(
+                Invocation {
+                    entry: Entry::Explicit,
+                    args: vec![],
+                    cli: Some(helper.with_file_name("fake_codex")),
+                    cwd: env::current_dir()?,
+                    tty: [true; 3],
+                    size: (100, 30),
+                    inside_tmux: false,
+                    tmux_found: true,
+                    provider: Provider::Default,
+                    capabilities: Capabilities {
+                        tmux: true,
+                        single_sender: true,
+                    },
+                },
+                &socket,
+                &helper,
+            )
+            .await?;
+            let Launch::Released { id, control } = launch else {
+                panic!()
+            };
+            std::process::exit(session::join(&Store::open(&socket, &id)?, control).await?)
+        }
+        "attach" => {
+            let id = args.next().unwrap();
+            std::process::exit(
+                codex_hud_rs::session::attach_with(&socket, id.to_str().unwrap()).await?,
+            )
+        }
         _ => panic!(),
     }
 }

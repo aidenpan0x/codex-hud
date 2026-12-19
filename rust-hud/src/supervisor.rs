@@ -26,12 +26,14 @@ use tokio::{
 struct Peer {
     socket: UnixStream,
     decoder: Decoder,
+    identified: bool,
 }
 impl Peer {
     fn new(socket: UnixStream, role: Role) -> Self {
         Self {
             socket,
             decoder: Decoder::new(Channel::Control, role),
+            identified: true,
         }
     }
     async fn read(&mut self) -> Result<Control> {
@@ -82,10 +84,10 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         .await??;
         let actual = tmux.as_ref().ok_or_else(invalid)?.inspect()?;
         let at = release(&owner, &actual, gate).await?;
-        Ok::<_, io::Error>((panel, layout, at))
+        Ok::<_, io::Error>((panel, layout, at, actual))
     }
     .await;
-    let (panel, layout, released_at) = match preparation {
+    let (panel, layout, released_at, actual) = match preparation {
         Ok(ready) => ready,
         Err(e) => {
             // Dropping the gate revoked permission before cleanup. The
@@ -103,18 +105,24 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         tmux,
         layout,
         panel: Some(panel),
-        launcher: online.then_some(launcher),
+        launcher: None,
+        expires: None,
         candidates: BTreeMap::new(),
         grant: SenderGrant::default(),
         next: 0,
         registration: Some(released_at + Duration::from_secs(5)),
     };
+    if online {
+        let reservation = session.reserve(&actual)?;
+        session.set_launcher(launcher, reservation);
+    }
     session.manage(control).await
 }
 
 async fn release(owner: &Owner, actual: &Targets, mut gate: UnixStream) -> Result<Instant> {
     let store = owner.store();
     if actual.dead
+        || actual.clients != 0
         || actual.extra
         || actual.panel.is_none()
         || store.load()? != store.record(actual, State::Preparing)?
@@ -240,6 +248,7 @@ struct Session {
     layout: Layout,
     panel: Option<Panel>,
     launcher: Option<Peer>,
+    expires: Option<Instant>,
     candidates: BTreeMap<u64, Peer>,
     grant: SenderGrant,
     next: u64,
@@ -256,8 +265,111 @@ async fn candidate_message(peers: &mut BTreeMap<u64, Peer>) -> (u64, Result<Cont
     futures_util::future::select_all(reads).await.0
 }
 
+struct Reservation(Instant);
+impl Reservation {
+    fn new() -> Self {
+        Self(Instant::now() + Duration::from_secs(3))
+    }
+}
+
+enum Outcome {
+    Exited(i32),
+    Interrupted,
+}
+
 impl Session {
+    fn reserve(&mut self, actual: &Targets) -> Result<Reservation> {
+        self.owner.store().verify(actual)?;
+        if self.launcher.is_some() || actual.clients != 0 || actual.dead {
+            return Err(invalid());
+        }
+        Ok(Reservation::new())
+    }
+
+    fn set_launcher(&mut self, peer: Peer, reservation: Reservation) {
+        self.expires = Some(reservation.0);
+        self.launcher = Some(peer);
+        // Advisory for sessions only. Only this event loop can admit a peer.
+        let _ = fs::create_dir(self.owner.store().dir().join("reserved"));
+    }
+
+    fn forget_launcher(&mut self) {
+        self.expires = None;
+        self.launcher = None;
+        let _ = fs::remove_dir(self.owner.store().dir().join("reserved"));
+    }
+
+    fn finish(&mut self, outcome: Outcome, now: u64) -> Result<i32> {
+        self.registration = None;
+        self.layout.apply(LayoutEvent::Disable, now);
+        let code = match outcome {
+            Outcome::Exited(code) => code,
+            Outcome::Interrupted => 125,
+        };
+        self.owner.save_result(code)?;
+        let mut record = self.owner.store().load()?;
+        record.state = State::Exited;
+        self.owner.save(&record)?;
+        Ok(code)
+    }
+
     async fn manage(&mut self, control: UnixListener) -> Result<()> {
+        let start = Instant::now();
+        let actual = match self.monitor(control).await {
+            Ok(dead) => Some(dead),
+            Err(e) => match self.tmux.inspect() {
+                Ok(t) if !t.dead => return Err(e),
+                t => t.ok(),
+            },
+        };
+        let outcome = actual
+            .as_ref()
+            .and_then(|t| t.exit_code)
+            .map_or(Outcome::Interrupted, Outcome::Exited);
+        let code = self.finish(outcome, start.elapsed().as_millis() as u64)?;
+        let written = Instant::now();
+        let retained =
+            actual.as_ref().is_some_and(|t| t.extra) || (actual.is_none() && !self.tmux.gone());
+        let mut confirmed = self.launcher.is_none();
+        if let Some(peer) = &mut self.launcher {
+            if retained {
+                let _ = send(&mut peer.socket, Control::Retained).await;
+            }
+            let _ = send(&mut peer.socket, Control::End(code as u8)).await;
+            confirmed = Self::receipt(peer, written + Duration::from_secs(1)).await;
+        }
+        let removed = self.tmux.cleanup_verified().unwrap_or(false) || self.tmux.gone();
+        if !confirmed && let Some(peer) = &mut self.launcher {
+            Self::receipt(peer, written + Duration::from_secs(4)).await;
+        }
+        self.forget_launcher();
+        let store = self.owner.store();
+        store.load()?;
+        if removed {
+            fs::remove_dir_all(store.dir())?;
+        } else {
+            // Keep the address and lock for manual cleanup of external targets.
+            fs::remove_file(store.dir().join("exit.json"))?;
+            fs::remove_file(store.dir().join("record.json"))?;
+        }
+        Ok(())
+    }
+
+    async fn receipt(peer: &mut Peer, until: Instant) -> bool {
+        loop {
+            match timeout_at(until, peer.read()).await {
+                Ok(Ok(Control::Receipt)) => return true,
+                Ok(Ok(Control::ClientGone | Control::Attach)) if Instant::now() < until => continue,
+                _ => {
+                    // An EOF after publication does not waive the recovery window.
+                    sleep_until(until).await;
+                    return false;
+                }
+            }
+        }
+    }
+
+    async fn monitor(&mut self, control: UnixListener) -> Result<Targets> {
         let start = Instant::now();
         let now = || start.elapsed().as_millis() as u64;
         let mut watch = self.tmux.watch()?;
@@ -266,10 +378,10 @@ impl Session {
             if inspect {
                 let t = self.tmux.inspect()?;
                 if t.dead {
-                    self.owner.save_result(t.exit_code.unwrap_or(125))?;
-                    self.owner
-                        .save(&self.owner.store().record(&t, State::Exited)?)?;
-                    return self.tmux.cleanup();
+                    return Ok(t);
+                }
+                if t.clients > 0 {
+                    self.expires = None;
                 }
                 inspect = self.apply(LayoutEvent::Targets(&t), now()).await?;
                 if inspect {
@@ -299,22 +411,60 @@ impl Session {
                         _ => LayoutEvent::Fault(id),
                     }
                 }
+                _ = async { sleep_until(self.expires.unwrap()).await }, if self.expires.is_some() => {
+                    let t = self.tmux.inspect()?;
+                    if t.dead { return Ok(t); }
+                    self.expires = None;
+                    if t.clients == 0 { self.forget_launcher(); }
+                    continue
+                }
                 result = async { self.launcher.as_mut().unwrap().read().await }, if self.launcher.is_some() => {
+                    let t = self.tmux.inspect()?;
+                    if t.dead { return Ok(t); }
                     let peer = self.launcher.as_mut().unwrap();
-                    if !matches!(result, Ok(Control::Release))
-                        || send(&mut peer.socket, Control::Released).await.is_err()
-                    {
-                        self.launcher = None;
+                    match result {
+                        Ok(Control::Release) if send(&mut peer.socket, Control::Released).await.is_ok() => continue,
+                        Ok(Control::Attach) if self.expires.is_some() && t.clients == 0 => {
+                            if send(&mut peer.socket, Control::Grant).await.is_ok() { continue; }
+                        }
+                        Ok(Control::ClientGone) => {
+                            let _ = send(&mut peer.socket, Control::Detached).await;
+                        }
+                        _ => ()
                     }
+                    self.forget_launcher();
                     continue
                 }
                 accepted = control.accept() => {
                     let (s, _) = accepted?;
                     self.next += 1;
-                    self.candidates.insert(self.next, Peer::new(s, Role::Provider));
+                    self.candidates.insert(self.next, Peer {socket:s, decoder:Decoder::default(), identified:false});
                     continue
                 }
                 (id, msg) = candidate_message(&mut self.candidates) => {
+                    if !self.candidates[&id].identified {
+                        if matches!(msg, Ok(Control::Attach)) {
+                            let mut peer = self.candidates.remove(&id).unwrap();
+                            peer.decoder = Decoder::new(Channel::Control, Role::Launcher);
+                            let t = self.tmux.inspect()?;
+                            if t.dead && self.launcher.is_none() {
+                                self.launcher = Some(peer);
+                                return Ok(t);
+                            }
+                            if let Ok(reservation) = self.reserve(&t) {
+                                if send(&mut peer.socket, Control::Grant).await.is_ok() {
+                                    self.set_launcher(peer,reservation);
+                                }
+                            } else {
+                                let _ = send(&mut peer.socket, Control::Deny).await;
+                            }
+                            if t.dead { return Ok(t); }
+                            continue
+                        }
+                        let peer = self.candidates.get_mut(&id).unwrap();
+                        peer.identified = true;
+                        peer.decoder = Decoder::new(Channel::Control,Role::Provider);
+                    }
                     if !self.provider(id, msg).await { continue }
                     LayoutEvent::Disable
                 }

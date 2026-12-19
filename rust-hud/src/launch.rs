@@ -58,8 +58,11 @@ pub(crate) async fn send(socket: &mut UnixStream, message: Control) -> Result<()
 pub(crate) async fn receive(socket: &mut UnixStream, decoder: &mut Decoder) -> Result<Control> {
     loop {
         let b = socket.read_u8().await?;
-        if let Some(Frame::Control { message }) = decoder.push(&[b])?.pop() {
-            return Ok(message);
+        if let Some(frame) = decoder.push(&[b])?.pop() {
+            return match frame {
+                Frame::Control { message } => Ok(message),
+                _ => Err(invalid()),
+            };
         }
     }
 }
