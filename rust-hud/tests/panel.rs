@@ -222,8 +222,81 @@ fn screen(term: &Terminal<TestBackend>) -> String {
     visible
 }
 
+async fn panel_text(width: u16, before: usize, change: bool, idle: u64, after: usize) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let (control, mut boss) = UnixStream::pair().unwrap();
+    let mut term = Terminal::new(TestBackend::new(width, 1)).unwrap();
+    let cfg = Settings::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let events = stream::poll_fn(|cx| rx.poll_recv(cx));
+    let run = run_panel_io(control, path.clone(), cfg, &mut term, events);
+    let driver = async move {
+        assert_eq!(
+            read(&mut boss).await,
+            Frame::Control {
+                message: Control::Ready
+            }
+        );
+        let mut peer = UnixStream::connect(&path).await.unwrap();
+        let mut s = sample();
+        send(&mut peer, s.clone()).await;
+        assert_eq!(read(&mut peer).await, Frame::Ack(s.key.clone()));
+        for _ in 0..before {
+            tx.send(Ok(f8())).unwrap();
+        }
+        for _ in 0..before + 2 {
+            tokio::task::yield_now().await;
+        }
+        if change {
+            drop(peer);
+            peer = UnixStream::connect(&path).await.unwrap();
+            s.key.connection = "c2".into();
+            s.key.generation = 2;
+            send(&mut peer, s.clone()).await;
+            assert_eq!(read(&mut peer).await, Frame::Ack(s.key.clone()));
+        }
+        tokio::time::advance(Duration::from_secs(idle)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..after {
+            tx.send(Ok(f8())).unwrap();
+        }
+        for _ in 0..after + 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            peer.try_read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(boss);
+        (tx, peer)
+    };
+    let (result, _keep) = tokio::join!(run, driver);
+    result.unwrap();
+    screen(&term)
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_single_row_keeps_metrics_readable_across_f8() {
+    let n = pages(&sample(), (24, 1), &Settings::default()).len();
+    for (steps, value) in [
+        (1, "0% left"),
+        (2, "81% left"),
+        (3, "3% used"),
+        (n, "05:00:00"),
+    ] {
+        let text = panel_text(24, 0, false, 15, steps).await;
+        assert!(text.contains(value), "{text}");
+        assert!(text.contains(&format!("{}/{}", steps + 1, n + 1)), "{text}");
+        assert!(text.width() <= 24);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn graphemes_fit_and_ack_after_draw() {
+    let n = pages(&sample(), (80, 1), &Settings::default()).len();
     for (extra, change, idle) in [
         (0, false, 0),
         (1, false, 0),
@@ -231,54 +304,7 @@ async fn graphemes_fit_and_ack_after_draw() {
         (1, false, 14),
         (1, false, 15),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data");
-        let (control, mut boss) = UnixStream::pair().unwrap();
-        let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
-        let cfg = Settings::default();
-        let n = pages(&sample(), (80, 1), &cfg).len();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let events = stream::poll_fn(|cx| rx.poll_recv(cx));
-        let run = run_panel_io(control, path.clone(), cfg, &mut term, events);
-        let driver = async move {
-            assert_eq!(
-                read(&mut boss).await,
-                Frame::Control {
-                    message: Control::Ready
-                }
-            );
-            let mut peer = UnixStream::connect(&path).await.unwrap();
-            let mut s = sample();
-            send(&mut peer, s.clone()).await;
-            assert_eq!(read(&mut peer).await, Frame::Ack(s.key.clone()));
-            for _ in 0..n + extra {
-                tx.send(Ok(f8())).unwrap();
-            }
-            for _ in 0..n + extra + 2 {
-                tokio::task::yield_now().await;
-            }
-            if change {
-                drop(peer);
-                peer = UnixStream::connect(&path).await.unwrap();
-                s.key.connection = "c2".into();
-                s.key.generation = 2;
-                send(&mut peer, s.clone()).await;
-                assert_eq!(read(&mut peer).await, Frame::Ack(s.key.clone()));
-            }
-            tokio::time::advance(Duration::from_secs(idle)).await;
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(
-                peer.try_read(&mut [0; 1]).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            drop(boss);
-            (tx, peer)
-        };
-        let (result, _keep) = tokio::join!(run, driver);
-        result.unwrap();
-        let text = screen(&term);
+        let text = panel_text(80, n + extra, change, idle, 0).await;
         let expected = if change || extra == 0 { 1 } else { 2 };
         assert!(text.contains(&format!("{expected}/{n}")), "{text}");
         assert_eq!(text.contains("05:00:00"), idle == 15, "{text}");

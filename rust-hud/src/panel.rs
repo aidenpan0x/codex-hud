@@ -646,22 +646,39 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
         .build(snapshot, height)
     };
     let mut rows = build(width);
-    // Leave room for a counter even on single-row panes.
-    if rows.len() > height && width >= 7 {
-        let reserve = if width >= 24 { 9 } else { 6 };
+    // The full UTC stamp and pager need 30 columns. When they would take
+    // more than half the pane, keep the metrics intact and page the time.
+    let separate = idle && width < 60;
+    let reserve = if width >= 24 {
+        9
+    } else if width >= 7 {
+        6
+    } else {
+        0
+    };
+    if rows.len() + usize::from(separate) > height && reserve > 0 {
         rows = build(width - reserve);
     }
-    let stamp = idle.then(|| {
+    let mut stamp = None;
+    if idle {
         let at = snapshot
             .collected_at
             .split_once('T')
             .map(|(_, time)| time)
             .unwrap_or(&snapshot.collected_at);
-        format!(
-            "Updated {} UTC",
-            at.split('.').next().unwrap_or(at).trim_end_matches('Z')
-        )
-    });
+        let at = at.split('.').next().unwrap_or(at).trim_end_matches('Z');
+        if separate {
+            let space = width - reserve;
+            let label = match space {
+                20.. => format!("Updated {at} UTC"),
+                14.. => format!("◷ {at} UTC"),
+                _ => fit(at, space, false),
+            };
+            rows.push(Line::from(Span::styled(label, style(settings, "warning"))));
+        } else {
+            stamp = Some(format!("Updated {at} UTC"));
+        }
+    }
     let total = rows.len().div_ceil(height);
     rows.chunks(height)
         .enumerate()
@@ -674,9 +691,7 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
             let show = total > 1 && badge.len() + 1 < width;
             let space = if show { width - badge.len() - 1 } else { width };
             let last = page.last_mut().unwrap();
-            if let Some(stamp) = &stamp
-                && space > 2
-            {
+            if let Some(stamp) = &stamp {
                 let stamp = fit(stamp, space - 2, true);
                 clip(last, space - stamp.width() - 1);
                 last.push_span(" ".repeat(space - stamp.width() - last.width()));
