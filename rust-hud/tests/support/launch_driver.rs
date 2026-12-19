@@ -41,9 +41,18 @@ async fn main() -> std::io::Result<()> {
             std::fs::write("request", request)
         }
         "__supervise" => serve(&socket, Settings::default()).await,
-        "__wait" => wait_and_exec(&socket),
+        "__wait" => {
+            if Path::new("late-upper").exists() {
+                std::fs::write("waiting-pid", std::process::id().to_string())?;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            wait_and_exec(&socket)
+        }
         "__panel" => {
             let s = UnixStream::connect(&socket).await?;
+            if Path::new("late-ready").exists() {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
             if Path::new("slow").exists() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }

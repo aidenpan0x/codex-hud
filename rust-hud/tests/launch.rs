@@ -87,9 +87,13 @@ impl Fixture {
                 single_sender: true,
             },
         };
-        start_with(i, &self.root(), &examples().join("launch_driver"))
-            .await
-            .unwrap()
+        let helper = self.0.path().join("helper");
+        let driver = if helper.exists() {
+            helper
+        } else {
+            examples().join("launch_driver")
+        };
+        start_with(i, &self.root(), &driver).await.unwrap()
     }
     fn calls(&self) -> Vec<u32> {
         fs::read_to_string(self.0.path().join("calls"))
@@ -430,4 +434,83 @@ async fn exercise_panel(lose_provider: bool) -> anyhow::Result<()> {
     finished(&store).await;
     child.wait()?;
     Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_preparation_removes_a_delayed_waiter() {
+    let f = Fixture::new("late-upper");
+    assert!(matches!(f.launch().await, Launch::Direct(0)));
+    assert_eq!(f.calls().len(), 1);
+    let pid: i32 = fs::read_to_string(f.0.path().join("waiting-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        while fs::read_dir(f.root()).unwrap().next().is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("cancelled waiter left a tmux session");
+    until(|| unsafe { libc::kill(pid, 0) } != 0).await;
+}
+
+fn delayed_tmux(flag: &str) -> Fixture {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new(flag);
+    symlink(examples().join("launch_driver"), f.0.path().join("driver")).unwrap();
+    for (name, body) in [
+        (
+            "helper",
+            r#"#!/bin/sh
+export REAL_TMUX="$(command -v tmux)"
+export PATH="$PWD:$PATH"
+exec ./driver "$@"
+"#,
+        ),
+        (
+            "tmux",
+            r#"#!/bin/sh
+if [ "$4" = list-panes ] && [ -f fail-first ]; then
+    mv fail-first injected
+    exit 1
+fi
+if [ "$4" = split-window ] && [ -f late-ready ]; then
+    "$REAL_TMUX" "$@" || exit 1
+    touch injected
+    sleep 0.7
+    exit 0
+fi
+exec "$REAL_TMUX" "$@"
+"#,
+        ),
+    ] {
+        let file = f.0.path().join(name);
+        fs::write(&file, body).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    f
+}
+
+#[tokio::test]
+async fn failed_first_inspection_keeps_cleanup_ownership() {
+    let f = delayed_tmux("fail-first");
+    assert!(matches!(f.launch().await, Launch::Direct(0)));
+    assert!(f.0.path().join("injected").exists());
+    assert_eq!(f.calls().len(), 1);
+    until(|| fs::read_dir(f.root()).unwrap().next().is_none()).await;
+}
+
+#[tokio::test]
+async fn ready_budget_includes_split_command_time() {
+    let f = delayed_tmux("late-ready");
+    let result = f.launch().await;
+    assert!(f.0.path().join("injected").exists());
+    assert!(
+        matches!(result, Launch::Direct(0)),
+        "late READY released Codex"
+    );
+    assert_eq!(f.calls().len(), 1);
+    assert_eq!(f.argv(f.calls()[0]), f.args());
+    until(|| fs::read_dir(f.root()).unwrap().next().is_none()).await;
 }

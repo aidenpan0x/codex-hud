@@ -147,9 +147,16 @@ impl Tmux {
             &["/bin/cat".into(), "-u".into()],
         )?;
         server.reservation = true;
+        if let Err(error) = server.inspect() {
+            let _ = server.cleanup_verified();
+            return Err(error);
+        }
         Ok(server)
     }
 
+    /// Return the identity from the creation command first. The caller must
+    /// hold this handle across the initial inspect so a transient read error
+    /// cannot orphan a reserved pane.
     pub fn create_with_upper(
         socket: &Path,
         (width, height): (u16, u16),
@@ -220,7 +227,7 @@ impl Tmux {
         else {
             return Err(invalid());
         };
-        let server = Self {
+        Ok(Self {
             socket: socket.into(),
             identity: identity(socket)?,
             marker: marker.into(),
@@ -230,9 +237,7 @@ impl Tmux {
             upper_pid: number(pid)?,
             panel: None,
             reservation: false,
-        };
-        server.inspect()?;
-        Ok(server)
+        })
     }
 
     fn command(&self) -> Result<Command> {
@@ -425,18 +430,28 @@ impl Tmux {
         self.cleanup_verified().map(|_| ())
     }
 
+    /// Only for an unreleased gate. Consuming the handle prevents any
+    /// subsequent release. The upper may still be waiting to connect.
+    pub(crate) fn cancel_waiter(mut self) -> Result<bool> {
+        self.reservation = true;
+        self.cleanup_verified()
+    }
+
     /// True only after removing the last verified target without extra panes.
     pub(crate) fn cleanup_verified(&self) -> Result<bool> {
         self.apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
         let verified = self.verify()?;
-        if let Some(panel) = verified.panel {
-            self.apply(&["kill-pane", "-t", &panel].map(Into::into))?;
+        if let Some(panel) = verified.panel
+            && let Err(error) = self.apply(&["kill-pane", "-t", &panel].map(Into::into))
+            && self.verify()?.panel.is_some()
+        {
+            return Err(error);
         }
         if verified.upper.is_none() {
             return Ok(false);
         }
         let current = self.inspect()?;
-        // Never kill a live gated command or an entire server. If the last known
+        // Never kill a released live command or an entire server. If the last known
         // pane is removed, tmux itself exits only when genuinely empty.
         if !current.extra && (current.dead || self.reservation) {
             run(self.command()?.args(["kill-pane", "-t", &self.upper]))?;

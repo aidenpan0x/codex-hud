@@ -90,16 +90,7 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         Err(e) => {
             // Dropping the gate revoked permission before cleanup. The
             // tmux socket file may outlive a successfully removed server.
-            let mut removed = false;
-            if let Some(tmux) = tmux {
-                for _ in 0..50 {
-                    if !matches!(tmux.inspect(), Ok(t) if !t.dead) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                removed = tmux.cleanup_verified().unwrap_or(false);
-            }
+            let removed = tmux.is_some_and(|server| server.cancel_waiter().unwrap_or(false));
             launch::discard(&owner, removed);
             return Err(e);
         }
@@ -169,6 +160,7 @@ async fn prepare(
             gate_path.clone().into_os_string(),
         ],
     )?);
+    tmux.inspect()?;
     let (mut gate, _) = listener.accept().await?;
     fs::remove_file(gate_path)?;
     gate.write_all(&bytes).await?;
@@ -177,8 +169,8 @@ async fn prepare(
         settings.display.full_panel,
         settings.panel_height,
     );
-    let mut panel = Panel::split(store, tmux, 1, h)?;
     let at = Instant::now();
+    let mut panel = Panel::split(store, tmux, 1, h)?;
     let mut layout = Layout::new(settings, 0);
     let targets = tmux.inspect()?;
     owner.save(&store.record(&targets, State::Preparing)?)?;

@@ -362,3 +362,60 @@ fn removed_upper_releases_only_panel() -> Result<()> {
     assert!(server.inspect().is_err());
     Ok(())
 }
+
+#[test]
+fn cleanup_continues_if_panel_exits_during_kill() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Inject a pane death immediately before the verified command reaches tmux.
+    if std::env::var_os("HUD_KILL_RACE").is_none() {
+        let dir = tempfile::tempdir_in("/private/tmp")?;
+        let script = dir.path().join("tmux");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+PATH="$ORIGINAL_PATH"
+if [ "$4" = kill-pane ] && [ "$6" = "$(cat panel 2>/dev/null)" ]; then
+    tmux "$@" || exit 1
+    touch raced
+fi
+exec tmux "$@"
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let old = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(dir.path().to_owned()).chain(std::env::split_paths(&old)),
+        )?;
+        let status = Command::new(std::env::current_exe()?)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("HUD_KILL_RACE", "yes")
+            .env("HOME", dir.path())
+            .env("ORIGINAL_PATH", old)
+            .env("PATH", path)
+            .args([
+                "--exact",
+                "cleanup_continues_if_panel_exits_during_kill",
+                "--nocapture",
+            ])
+            .status()?;
+        ensure!(
+            status.success(),
+            "cleanup race left the verified upper behind"
+        );
+        return Ok(());
+    }
+    let socket = std::env::current_dir()?.join("race");
+    let _guard = Fixture(socket.clone());
+    let mut server = Tmux::create_with_upper(&socket, (80, 30), "race", &command("read -r x"))?;
+    let upper = server.inspect()?.upper;
+    let panel = server.split_panel(5, &command("exec /bin/sleep 10"))?;
+    fs::write("panel", panel)?;
+    tmux(&socket, &["send-keys", "-t", &upper, "Enter"])?;
+    until(&server, |t| t.dead)?;
+    let result = server.cleanup();
+    assert!(Path::new("raced").exists());
+    assert!(server.inspect().is_err(), "dead upper left behind");
+    result?;
+    Ok(())
+}
