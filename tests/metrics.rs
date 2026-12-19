@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use codex_hud_rs::{
     codex::Status,
     metrics::{Collector, Settings, sanitize},
-    wire::{Decoder, Frame},
+    wire::{Decoder, Frame, Git},
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -302,37 +302,48 @@ fn history_limits_rows_to_thread_and_preserves_unrelated_fields() {
     );
 }
 
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=HUD",
+            "-c",
+            "user.email=hud@example.invalid",
+        ])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed: {status}");
+}
+
+fn collect_git(dir: &Path) -> Git {
+    let mut settings = Settings::default();
+    settings.display.full_panel = false;
+    let mut c = Collector::new(settings, dir.into());
+    c.update(state("A", dir), 0);
+    let job = c.take_jobs(0).pop().unwrap();
+    assert!(c.accept(job.run()));
+    *c.latest().unwrap().metrics.git.unwrap()
+}
+
 #[test]
 fn git_line_counts_compare_the_worktree_to_head() {
     let home = tempdir().unwrap();
     let dir = home.path();
-    let git = |args: &[&str]| {
-        let status = std::process::Command::new("git")
-            .current_dir(dir)
-            .args([
-                "-c",
-                "user.name=HUD",
-                "-c",
-                "user.email=hud@example.invalid",
-            ])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
-    let collect = || {
-        let mut settings = Settings::default();
-        settings.display.full_panel = false;
-        let mut c = Collector::new(settings, dir.into());
-        c.update(state("A", dir), 0);
-        let job = c.take_jobs(0).pop().unwrap();
-        assert!(c.accept(job.run()));
-        c.latest().unwrap().metrics.git.unwrap()
-    };
+    let git = |args: &[&str]| run_git(dir, args);
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).unwrap();
     git(&["init", "-q"]);
+    git(&["config", "diff.relative", "true"]);
     fs::write(dir.join("old"), "removed\n".repeat(43)).unwrap();
     git(&["add", "old"]);
-    assert_eq!(collect().insertions, Some(43));
+    assert_eq!(collect_git(&nested).insertions, Some(43));
     git(&["commit", "-qm", "base"]);
     fs::write(dir.join("new"), "added\n".repeat(34)).unwrap();
     fs::write(dir.join("binary"), [0, 1, 2]).unwrap();
@@ -340,9 +351,28 @@ fn git_line_counts_compare_the_worktree_to_head() {
     fs::write(dir.join("new"), "added\n".repeat(33)).unwrap();
     fs::remove_file(dir.join("old")).unwrap();
     fs::write(dir.join("untracked"), "ignore\n").unwrap();
-    let g = collect();
+    let g = collect_git(&nested);
     assert_eq!((g.insertions, g.deletions), (Some(33), Some(43)));
     assert_eq!(g.untracked, Some(1));
+}
+
+#[test]
+fn git_line_counts_skip_pure_renames_without_losing_other_changes() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let git = |args: &[&str]| run_git(dir, args);
+    git(&["init", "-q"]);
+    git(&["config", "diff.renames", "false"]);
+    fs::write(dir.join("old"), "one\ntwo\nthree\n").unwrap();
+    fs::write(dir.join("other"), "first\n").unwrap();
+    git(&["add", "old", "other"]);
+    git(&["commit", "-qm", "base"]);
+    git(&["mv", "old", "new\tname\n"]);
+    let g = collect_git(dir);
+    assert_eq!((g.insertions, g.deletions), (Some(0), Some(0)));
+    fs::write(dir.join("other"), "first\nsecond\n").unwrap();
+    let g = collect_git(dir);
+    assert_eq!((g.insertions, g.deletions), (Some(1), Some(0)));
 }
 
 #[test]

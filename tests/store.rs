@@ -190,6 +190,28 @@ fn atomic_record_replacement() {
 }
 
 #[test]
+fn concurrent_panel_updates_keep_the_record_readable() {
+    let (_temp, store) = fixture();
+    let _tmux = UnixListener::bind(store.tmux()).unwrap();
+    let owner = store.claim().unwrap();
+    let mut record = store.record(&actual(&store), State::Released).unwrap();
+    owner.save(&record).unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for i in 0..64 {
+                record.panel = (i % 2 == 0).then(|| "%4".to_owned());
+                owner.save(&record).unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            let snapshot = store.load().unwrap();
+            assert_eq!(snapshot.state, State::Released);
+            assert!(matches!(snapshot.panel.as_deref(), None | Some("%4")));
+        }
+    });
+}
+
+#[test]
 fn exit_requires_private_matching_record_but_no_live_service() {
     let (temp, store) = fixture();
     let tmux = UnixListener::bind(store.tmux()).unwrap();

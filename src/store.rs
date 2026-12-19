@@ -81,16 +81,27 @@ fn file_identity(meta: &Metadata) -> Result<(u64, u64)> {
 }
 
 fn open_private(path: &Path, writable: bool) -> Result<File> {
-    let identity = file_identity(&fs::symlink_metadata(path)?)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(writable)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    if file_identity(&file.metadata()?)? != identity {
-        return Err(invalid());
+    // A snapshot can be replaced between lstat, open and fstat. Recheck
+    // both identities on a fresh open. The writable lock must never rotate.
+    for _ in 0..3 {
+        let identity = file_identity(&fs::symlink_metadata(path)?)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let opened = file.metadata()?;
+        if !writable && opened.nlink() == 0 {
+            continue;
+        }
+        if file_identity(&opened)? == identity {
+            return Ok(file);
+        }
+        if writable {
+            break;
+        }
     }
-    Ok(file)
+    Err(invalid())
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {

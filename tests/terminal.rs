@@ -521,7 +521,19 @@ fn terminal_contract() -> Result<()> {
             ))
             .output()
     };
-    let supervisor = role("__supervise")?;
+    let mut supervisor = role("__supervise")?;
+    // A single process scan can miss the supervisor under concurrent PTY load.
+    // Retry only "no match", and still require one unambiguous PID below.
+    if supervisor.status.code() == Some(1) {
+        wait(
+            || {
+                supervisor = role("__supervise").unwrap();
+                supervisor.status.code() != Some(1)
+            },
+            "original supervisor",
+        );
+    }
+    ensure!(supervisor.status.success(), "supervisor lookup failed");
     let pid = std::str::from_utf8(&supervisor.stdout)?
         .trim()
         .parse::<i32>()?;

@@ -849,10 +849,11 @@ fn git_status(git: &Path, cwd: &Path, budget: &Budget, stats: bool) -> Option<Gi
             "diff",
             "--numstat",
             "-z",
+            "--no-relative",
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=all",
-            "--no-renames",
+            "--find-renames=100%",
             base,
             "--",
         ];
@@ -869,9 +870,15 @@ fn git_status(git: &Path, cwd: &Path, budget: &Budget, stats: bool) -> Option<Gi
 
 fn parse_numstat(data: &[u8]) -> Option<(u64, u64)> {
     let (mut added, mut removed) = (0u64, 0u64);
-    for record in data.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+    let mut records = data.split(|b| *b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
         let mut fields = record.splitn(3, |b| *b == b'\t');
         let (plus, minus) = (fields.next()?, fields.next()?);
+        // In --numstat -z a rename has an empty path followed by two NUL-separated paths.
+        if fields.next()?.is_empty() {
+            records.next()?;
+            records.next()?;
+        }
         if plus == b"-" && minus == b"-" {
             continue; // Binary files have no line counts.
         }

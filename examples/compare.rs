@@ -2,7 +2,7 @@
 //! followed by --smoke. Preserve stdout as NDJSON. Only the final accepted
 //! field of a full, successful run is a verdict.
 use anyhow::{Context, Result, ensure};
-use codex_hud_rs::performance::{Idle, Run, Samples, Usage, evaluate, summarize};
+use codex_hud_rs::performance::{Idle, Run, Samples, Usage, summarize};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
@@ -523,11 +523,11 @@ fn main() -> Result<()> {
     if smoke {
         return emit(json!({"smoke":true,"accepted":null}));
     }
-    let accepted = evaluate(&baseline, &candidate)?;
     let (baseline, candidate) = (summarize(&baseline)?, summarize(&candidate)?);
+    let checks = baseline.compare(&candidate);
     emit(
         json!({"smoke":false,"runs_each":rounds,"idle_samples_each":rounds*60,"keys_each":rounds*100,
-        "baseline":baseline,"candidate":candidate,"checks":baseline.compare(&candidate),"accepted":accepted}),
+        "baseline":baseline,"candidate":candidate,"checks":checks,"accepted":checks.accepted()}),
     )
 }
 

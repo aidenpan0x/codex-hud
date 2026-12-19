@@ -1,5 +1,6 @@
 /target/
 /local.json
+/codex/local.json
 /docs/superpowers/
 *.log
 .env*

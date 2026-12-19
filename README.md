@@ -114,7 +114,7 @@ The [extended example](local.example.json) enables options such as workspace hea
 
 ## Metrics and privacy
 
-- **Git** refreshes at most once every three seconds. `*` marks local changes, including untracked files. ↑ and ↓ count commits ahead of and behind the upstream branch. `[+33 -43]` means 33 lines added and 43 deleted in tracked files compared with `HEAD`, combining staged and unstaged changes. Before the first commit, only staged changes count. Untracked and binary files contribute no lines.
+- **Git** refreshes at most once every three seconds. `*` marks local changes, including untracked files. ↑ and ↓ count commits ahead of and behind the upstream branch. `[+33 -43]` means 33 lines added and 43 deleted in tracked files across the repository compared with `HEAD`, combining staged and unstaged changes. Before the first commit, only staged changes count. Untracked files, binary files and renames with unchanged content contribute no lines.
 - **Usage** shows `pace` as the percentage of quota used minus the percentage of the quota window elapsed. A positive value means you're using quota faster than an even pace.
 - **Cache** hit rate divides cache reads by total input. Output speed includes time waiting for tools. Cost and credits come from the session data supplied by Codex.
 - **History** uses read-only queries against local Codex SQLite databases for the current thread's timing, event counts, subagent count and goal status. These queries exclude message bodies, tool arguments and outputs.

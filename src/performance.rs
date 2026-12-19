@@ -62,6 +62,12 @@ pub struct Verdict {
     pub latency: bool,
 }
 
+impl Verdict {
+    pub fn accepted(&self) -> bool {
+        self.cold && self.rss && self.cpu && self.latency
+    }
+}
+
 impl Summary {
     pub fn compare(&self, candidate: &Self) -> Verdict {
         Verdict {
@@ -75,7 +81,7 @@ impl Summary {
 
 pub fn evaluate(baseline: &Samples, candidate: &Samples) -> Result<bool> {
     let check = summarize(baseline)?.compare(&summarize(candidate)?);
-    Ok(check.cold && check.rss && check.cpu && check.latency)
+    Ok(check.accepted())
 }
 
 fn p95(mut times: Vec<u64>) -> u64 {

@@ -362,10 +362,9 @@ async fn lost_creation_reply_cancels_only_the_original_waiter() {
                     .success()
             );
         } else {
-            assert!(
-                fs::read_dir(f.root()).unwrap().next().is_none(),
-                "timed-out creation leaked its private server"
-            );
+            // Direct fallback can finish before the supervisor has removed
+            // the cancelled session. Require both cleanup and process exit.
+            until(|| fs::read_dir(f.root()).unwrap().next().is_none()).await;
             until(|| unsafe { libc::kill(pid, 0) } != 0).await;
         }
     }
