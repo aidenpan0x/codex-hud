@@ -12,7 +12,11 @@ use std::{
     fs::OpenOptions,
     io::{self, Read},
     os::fd::OwnedFd,
-    os::unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -75,6 +79,10 @@ pub struct GitStatus {
     pub show_dirty: bool,
     pub show_ahead_behind: bool,
     pub show_file_stats: bool,
+    pub show_worktree: bool,
+    pub protected_branches: Vec<String>,
+    pub push_warning_threshold: u64,
+    pub push_critical_threshold: u64,
     pub branch_overflow: String,
 }
 
@@ -126,8 +134,28 @@ impl Settings {
                 .take(),
         )
         .expect("bundled colors");
+        // The bundled palette only overrides part of the legacy defaults.
+        for (key, value) in [
+            ("git", "magenta"),
+            ("usageCaution", "yellow"),
+            ("custom", "208"),
+            ("barFilled", "█"),
+            ("barEmpty", "░"),
+        ] {
+            colors.entry(key.into()).or_insert_with(|| value.into());
+        }
         if let Some(overrides) = root["colors"].as_object() {
             for (k, v) in overrides {
+                if matches!(k.as_str(), "barFilled" | "barEmpty") {
+                    if let Some(s) = v.as_str()
+                        && s.graphemes(true).count() == 1
+                        && sanitize(s) == s
+                        && !s.trim().is_empty()
+                    {
+                        colors.insert(k.clone(), s.into());
+                    }
+                    continue;
+                }
                 let value = match v {
                     Value::String(s)
                         if (s.len() == 7
@@ -155,6 +183,23 @@ impl Settings {
                 }
             }
         }
+        let mut protected_branches = Vec::new();
+        for name in g["protectedBranches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(label)
+        {
+            let name: String = name.graphemes(true).take(100).collect();
+            if !protected_branches.contains(&name) {
+                protected_branches.push(name);
+            }
+            if protected_branches.len() == 20 {
+                break;
+            }
+        }
+        let threshold = |key: &str| g[key].as_f64().unwrap_or(0.0) as u64;
         Self {
             colors,
             path_levels: root["pathLevels"]
@@ -217,6 +262,10 @@ impl Settings {
                 show_dirty: g["showDirty"].as_bool().unwrap_or(true),
                 show_ahead_behind: g["showAheadBehind"].as_bool().unwrap_or(true),
                 show_file_stats: g["showFileStats"].as_bool().unwrap_or(true),
+                show_worktree: g["showWorktree"].as_bool().unwrap_or(false),
+                protected_branches,
+                push_warning_threshold: threshold("pushWarningThreshold"),
+                push_critical_threshold: threshold("pushCriticalThreshold"),
                 branch_overflow: choice(&g["branchOverflow"], &["wrap", "truncate"]),
             },
         }
@@ -479,6 +528,28 @@ impl Slot {
     }
 }
 
+// Keep only file metadata. Distinct identities can share a truncated display label.
+#[derive(PartialEq)]
+struct AuthVersion {
+    device: u64,
+    inode: u64,
+    ctime: i64,
+    nanos: i64,
+    size: u64,
+}
+impl AuthVersion {
+    fn read(home: &Path) -> Option<Self> {
+        let m = home.join("auth.json").metadata().ok()?;
+        Some(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            ctime: m.ctime(),
+            nanos: m.ctime_nsec(),
+            size: m.size(),
+        })
+    }
+}
+
 /// One instance per authorized sender. All scheduling times are monotonic milliseconds.
 pub struct Collector {
     settings: Settings,
@@ -487,6 +558,7 @@ pub struct Collector {
     scope: Scope,
     seq: u64,
     metrics: Metrics,
+    headline_version: Option<AuthVersion>,
     repo: Slot,
     history: Slot,
 }
@@ -499,6 +571,7 @@ impl Collector {
             scope: Scope::default(),
             seq: 0,
             metrics: Metrics::default(),
+            headline_version: None,
             repo: Slot::default(),
             history: Slot::default(),
         }
@@ -531,6 +604,9 @@ impl Collector {
         {
             self.metrics.git = None;
         }
+        if self.settings.display.show_auth {
+            self.headline_version = AuthVersion::read(&self.home);
+        }
         self.metrics.refresh(status, &self.settings);
         self.snapshot()
     }
@@ -542,9 +618,16 @@ impl Collector {
 
     fn snapshot(&mut self) -> Snapshot {
         self.seq += 1;
+        let account_label = self.settings.display.account_label(&self.home);
+        if let Some(session) = self.metrics.session.as_mut()
+            && session.headline.is_some()
+            && self.headline_version != AuthVersion::read(&self.home)
+        {
+            session.headline = None;
+        }
         let mut metrics = self.metrics.clone();
         if let Some(session) = metrics.session.as_mut() {
-            session.account_label = self.settings.display.account_label(&self.home);
+            session.account_label = account_label;
         }
         Snapshot {
             key: Key {
@@ -769,7 +852,8 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
             .ok();
         h.agents = db
             .query_row(
-                "SELECT count(*) FROM thread_spawn_edges WHERE parent_thread_id=?",
+                "SELECT (SELECT count(*) FROM thread_spawn_edges WHERE parent_thread_id=?1)
+                 FROM threads WHERE id=?1",
                 [id],
                 |r| r.get(0),
             )
@@ -778,7 +862,7 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
     if let Some(db) = database(&home.join("thread_history_1.sqlite"), budget) {
         // Older schemas may lack individual timing columns.
         let number = |sql: &str| db.query_row(sql, [id], |r| r.get(0)).ok();
-        h.turns = number("SELECT count(*) FROM thread_turns WHERE thread_id=?");
+        h.turns = number("SELECT count(*) FROM thread_turns WHERE thread_id=? GROUP BY thread_id");
         h.elapsed_ms = number(
             "SELECT sum(duration_ms) FROM thread_turns WHERE thread_id=? AND status!='inProgress'",
         );
@@ -788,8 +872,9 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
         h.finished_at = number(
             "SELECT max(completed_at) FROM thread_turns WHERE thread_id=? AND status='completed'",
         );
-        let _ = db.query_row(
-            "SELECT count(CASE WHEN item_type='commandExecution' THEN 1 END),
+        if h.turns.is_some() {
+            let _ = db.query_row(
+                "SELECT count(CASE WHEN item_type='commandExecution' THEN 1 END),
             count(CASE WHEN item_type='fileChange' THEN 1 END),
             count(CASE WHEN item_type='webSearch' THEN 1 END),
             count(CASE WHEN item_type='dynamicToolCall' THEN 1 END),
@@ -798,19 +883,20 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
             count(CASE WHEN item_type='contextCompaction' THEN 1 END),
             count(CASE WHEN item_type='plan' THEN 1 END)
             FROM thread_items WHERE thread_id=?",
-            [id],
-            |r| {
-                h.shell = r.get(0).ok();
-                h.edits = r.get(1).ok();
-                h.searches = r.get(2).ok();
-                h.dynamic = r.get(3).ok();
-                h.mcp = r.get(4).ok();
-                h.skills = r.get(5).ok();
-                h.compactions = r.get(6).ok();
-                h.plans = r.get(7).ok();
-                Ok(())
-            },
-        );
+                [id],
+                |r| {
+                    h.shell = r.get(0).ok();
+                    h.edits = r.get(1).ok();
+                    h.searches = r.get(2).ok();
+                    h.dynamic = r.get(3).ok();
+                    h.mcp = r.get(4).ok();
+                    h.skills = r.get(5).ok();
+                    h.compactions = r.get(6).ok();
+                    h.plans = r.get(7).ok();
+                    Ok(())
+                },
+            );
+        }
     }
     if let Some(db) = database(&home.join("goals_1.sqlite"), budget) {
         h.goal_status = db

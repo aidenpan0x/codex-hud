@@ -160,8 +160,20 @@ fn labels_are_opt_in_and_refreshed_before_resending() {
     settings.display.show_auth = true;
     settings.display.show_auth_user = true;
     let mut c = Collector::new(settings.clone(), dir.into());
+    let workspace = |headline: &str| {
+        let mut input = state("A", dir);
+        input
+            .account
+            .as_mut()
+            .unwrap()
+            .workspace
+            .as_mut()
+            .unwrap()
+            .headline = Some(headline.into());
+        input
+    };
     assert_eq!(
-        c.update(state("A", dir), 0)
+        c.update(workspace("Workspace A"), 0)
             .metrics
             .session
             .unwrap()
@@ -169,7 +181,16 @@ fn labels_are_opt_in_and_refreshed_before_resending() {
             .as_deref(),
         Some("develop…")
     );
+    let message = |s| String::from_utf8(Frame::Snapshot(s).encode().unwrap()).unwrap();
+    let fresh = message(c.latest().unwrap());
+    assert!(fresh.contains("Workspace A"));
+    assert!(!fresh.contains("SECRET_CANARY"));
+    let result = c.take_jobs(0).pop().unwrap().run();
     login("bob@example.org");
+    assert!(c.accept(result));
+    let switched = message(c.latest().unwrap());
+    assert!(!switched.contains("Workspace A"));
+    assert!(switched.contains("bob"));
     assert_eq!(
         c.latest()
             .unwrap()
@@ -180,6 +201,14 @@ fn labels_are_opt_in_and_refreshed_before_resending() {
             .as_deref(),
         Some("bob")
     );
+    assert!(message(c.update(workspace("Workspace B"), 1)).contains("Workspace B"));
+    login("bob@other.example");
+    assert!(!message(c.latest().unwrap()).contains("Workspace B"));
+    assert!(message(c.update(workspace("Workspace C"), 2)).contains("Workspace C"));
+    fs::remove_file(dir.join("auth.json")).unwrap();
+    let logged_out = message(c.latest().unwrap());
+    assert!(!logged_out.contains("Workspace C"));
+    assert!(!logged_out.contains("bob"));
     login("a\u{202e}@example.org");
     assert!(
         c.latest()
@@ -336,6 +365,51 @@ fn schema_changes_preserve_independent_fields() {
     assert_eq!(h.goal_tokens, None);
     assert_eq!(h.turns, Some(1));
     assert_eq!(h.elapsed_ms, None);
+}
+
+#[test]
+fn missing_history_is_unknown_while_known_empty_counts_are_zero() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    Connection::open(dir.join("thread_history_1.sqlite")).unwrap().execute_batch(
+        "CREATE TABLE thread_turns(thread_id); INSERT INTO thread_turns VALUES('A');
+         CREATE TABLE thread_items(thread_id,item_type); INSERT INTO thread_items VALUES('B','commandExecution');"
+    ).unwrap();
+    Connection::open(dir.join("state_5.sqlite")).unwrap().execute_batch(
+        "CREATE TABLE threads(id,created_at); INSERT INTO threads VALUES('A',1);
+         CREATE TABLE thread_spawn_edges(parent_thread_id); INSERT INTO thread_spawn_edges VALUES('B');"
+    ).unwrap();
+    let mut settings = Settings::default();
+    settings.git_status.enabled = false;
+    let mut c = Collector::new(settings, dir.into());
+    for (thread, count) in [("A", Some(0)), ("C", None)] {
+        c.update(state(thread, dir), 0);
+        for j in c.take_jobs(0) {
+            assert!(c.accept(j.run()));
+        }
+        let h = c.latest().unwrap().metrics.history.unwrap();
+        assert_eq!(h.shell, count);
+        assert_eq!(h.agents, count);
+        assert_eq!(h.turns, count.map(|_| 1));
+    }
+}
+
+#[test]
+fn preserves_extended_palette_and_git_settings() {
+    let home = tempdir().unwrap();
+    let path = home.path().join("local.json");
+    fs::write(&path, r##"{"colors":{"git":11,"usageCaution":"#ff2299","custom":"dim","barFilled":"=","barEmpty":"-"},
+        "gitStatus":{"showWorktree":true,"protectedBranches":[" main ","main","release"],"pushWarningThreshold":3,"pushCriticalThreshold":7}}"##).unwrap();
+    let settings = Settings::load(&path).unwrap();
+    assert!(settings.git_status.show_worktree);
+    assert_eq!(settings.git_status.protected_branches, ["main", "release"]);
+    assert_eq!(settings.git_status.push_warning_threshold, 3);
+    assert_eq!(settings.git_status.push_critical_threshold, 7);
+    assert_eq!(settings.colors.get("git").map(String::as_str), Some("11"));
+    assert_eq!(settings.colors["usageCaution"], "#ff2299");
+    assert_eq!(settings.colors["custom"], "dim");
+    assert_eq!(settings.colors["barFilled"], "=");
+    assert_eq!(settings.colors["barEmpty"], "-");
 }
 
 #[test]
