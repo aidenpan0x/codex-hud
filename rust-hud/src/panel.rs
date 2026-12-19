@@ -347,7 +347,7 @@ impl Layout<'_> {
             _ => "context",
         };
         let amount = Span::styled(value, style(self.cfg, key));
-        if self.width < 21 {
+        if self.width < 21 || amount.width() + 10 > self.width {
             Line::from(amount)
         } else {
             self.field("◌ Context", amount)

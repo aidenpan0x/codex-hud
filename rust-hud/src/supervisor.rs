@@ -65,7 +65,9 @@ pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
         .write(true)
         .mode(0o600)
         .open(store.dir().join("settings.json"))?;
-    serde_json::to_writer(file, &settings)?;
+    // Resolve before MCP filters the environment or changes working directory.
+    let home = crate::entry::codex_home(&env::current_dir()?).ok_or_else(invalid)?;
+    serde_json::to_writer(file, &(&settings, home))?;
     run(owner, listener, settings).await
 }
 
@@ -74,7 +76,10 @@ pub async fn replace(socket: &Path) -> Result<()> {
     let store = store_for(socket)?;
     let launcher = Peer::new(inherited()?, Role::Launcher);
     let owner = store.claim()?;
-    if store.result()?.is_some() || store.load()?.state != State::Released {
+    if store.result()?.is_some() {
+        return finish_saved(&owner).await;
+    }
+    if store.load()?.state != State::Released {
         return Err(invalid());
     }
     let tmux = Tmux::recorded(&store)?;
@@ -99,6 +104,48 @@ pub async fn replace(socket: &Path) -> Result<()> {
         registration: None,
     };
     session.manage(listener, Some(launcher)).await
+}
+
+// The original monotonic write instant was process-local. Restart the
+// delivery grace period so a reconnect can still read the result.
+async fn finish_saved(owner: &Owner) -> Result<()> {
+    let store = owner.store();
+    let start = Instant::now();
+    if store.load()?.state == State::Preparing {
+        return Err(invalid());
+    }
+    sleep_until(start + Duration::from_secs(1)).await;
+    let removed = match Tmux::recorded(store) {
+        Ok(tmux) if tmux.gone() => true,
+        Ok(tmux) => {
+            if !tmux.inspect()?.dead {
+                return Err(invalid());
+            }
+            tmux.cleanup_verified()? || tmux.gone()
+        }
+        Err(_)
+            if fs::symlink_metadata(store.tmux())
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            true
+        }
+        Err(e) => return Err(e),
+    };
+    sleep_until(start + Duration::from_secs(4)).await;
+    retire(owner, removed)
+}
+
+fn retire(owner: &Owner, removed: bool) -> Result<()> {
+    let store = owner.store();
+    store.load()?;
+    if removed {
+        fs::remove_dir_all(store.dir())?;
+    } else {
+        // Keep the address and lock for manual cleanup of external targets.
+        fs::remove_file(store.dir().join("exit.json"))?;
+        fs::remove_file(store.dir().join("record.json"))?;
+    }
+    Ok(())
 }
 
 pub async fn supervise(owner: Owner, control: UnixListener) -> Result<()> {
@@ -211,7 +258,7 @@ async fn prepare(
     let listener = UnixListener::bind(&gate_path)?;
     // create_with_upper installs remain-on-exit and the death hook on
     // the creation command queue before we attempt to split the panel.
-    let tmux = server.insert(Tmux::create_with_upper(
+    let created = Tmux::create_with_upper(
         &store.tmux(),
         boot.size,
         store.id(),
@@ -220,7 +267,16 @@ async fn prepare(
             "__wait".into(),
             gate_path.clone().into_os_string(),
         ],
-    )?);
+    );
+    let tmux = match created {
+        Ok(tmux) => server.insert(tmux),
+        Err(e) => {
+            if e.kind() != ErrorKind::AlreadyExists {
+                *server = Tmux::pending_waiter(store).ok();
+            }
+            return Err(e);
+        }
+    };
     tmux.inspect()?;
     let (mut gate, _) = listener.accept().await?;
     fs::remove_file(gate_path)?;
@@ -402,16 +458,7 @@ impl Session {
             Self::receipt(peer, written + Duration::from_secs(4)).await;
         }
         self.forget_launcher();
-        let store = self.owner.store();
-        store.load()?;
-        if removed {
-            fs::remove_dir_all(store.dir())?;
-        } else {
-            // Keep the address and lock for manual cleanup of external targets.
-            fs::remove_file(store.dir().join("exit.json"))?;
-            fs::remove_file(store.dir().join("record.json"))?;
-        }
-        Ok(())
+        retire(&self.owner, removed)
     }
 
     async fn receipt(peer: &mut Peer, until: Instant) -> bool {

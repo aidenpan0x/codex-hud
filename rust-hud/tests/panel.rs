@@ -121,6 +121,14 @@ fn narrow_pages_keep_clusters_path_tail_and_numbers() {
 }
 
 #[test]
+fn paged_context_keeps_the_token_unit_at_thirty_columns() {
+    let mut cfg = Settings::default();
+    cfg.display.context_value = "tokens".into();
+    let text = lines(&sample(), (30, 1), &cfg).join("\n");
+    assert!(text.contains("9000/258000 tokens"), "{text}");
+}
+
+#[test]
 fn priorities_colors_units_and_display_settings() {
     let mut s = sample();
     let mut cfg = Settings::default();

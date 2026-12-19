@@ -39,7 +39,7 @@ fn settings() -> Result<Settings> {
 
 // MCP need not inherit launcher environment. Each role, including a newly
 // created panel after collapse, uses the supervisor's typed startup settings.
-fn frozen(socket: &Path) -> Result<Settings> {
+fn frozen(socket: &Path) -> Result<(Settings, PathBuf)> {
     let data = fs::read(socket.with_file_name("settings.json"))?;
     Ok(serde_json::from_slice(&data)?)
 }
@@ -78,13 +78,14 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
                 Some("__wait") => return launch::wait_and_exec(socket).map(|_| 0),
                 Some("__panel") => {
                     let control = UnixStream::connect(socket).await?;
-                    panel::run_panel(control, socket.with_file_name("data"), frozen(socket)?)
+                    panel::run_panel(control, socket.with_file_name("data"), frozen(socket)?.0)
                         .await?;
                     return Ok(0);
                 }
                 Some("provider") => {
                     let control = UnixStream::connect(socket.with_file_name("control")).await?;
-                    provider::run_provider(control, socket.to_owned(), frozen(socket)?).await?;
+                    let (settings, home) = frozen(socket)?;
+                    provider::run_provider(control, socket.to_owned(), settings, home).await?;
                     return Ok(0);
                 }
                 _ => (),

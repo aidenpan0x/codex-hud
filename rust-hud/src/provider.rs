@@ -7,7 +7,6 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    env,
     future::pending,
     io::ErrorKind,
     path::PathBuf,
@@ -27,12 +26,11 @@ pub async fn run_provider(
     control: UnixStream,
     data: PathBuf,
     settings: Settings,
+    home: PathBuf,
 ) -> io::Result<()> {
-    let home = env::var_os("CODEX_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".codex")))
-        .ok_or(ErrorKind::NotFound)?;
+    if !home.is_absolute() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     run_provider_io(
         control,
         move || UnixStream::connect(data.clone()),

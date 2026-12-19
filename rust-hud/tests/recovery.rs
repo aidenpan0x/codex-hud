@@ -133,6 +133,51 @@ async fn only_one_replacement() {
 }
 
 #[tokio::test]
+async fn saved_result_after_crash_completes_cleanup() {
+    let f = Fixture::new("hold");
+    let (s, mut launcher) = f.live().await;
+    let pid = s.load().unwrap().upper_pid;
+    exit42(&f);
+    expect(&mut launcher, Control::End(42)).await;
+    crash(&f);
+    until(|| s.claim().is_ok()).await;
+    let mut child = foreground(&f, Some(s.id()));
+    let status = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cleanup must not delay result delivery");
+    assert_eq!(status.exit_code(), 42);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(s.result().unwrap(), Some(42));
+    assert!(s.claim().is_err());
+    assert!(
+        !Command::new("tmux")
+            .args(["-N", "-S"])
+            .arg(s.tmux())
+            .arg("has-session")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(f.calls(), [pid]);
+    timeout(Duration::from_secs(4), async {
+        while s.dir().exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("dead supervisor left the private session behind");
+    finished(&s).await;
+}
+
+#[tokio::test]
 async fn saved_result_without_service() {
     let f = Fixture::new("hold");
     let (s, launcher) = f.live().await;

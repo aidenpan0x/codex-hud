@@ -300,6 +300,14 @@ exec ./driver "$@"
 if [ "$4" = kill-pane ]; then
     echo "$6" >> removed
 fi
+if [ "$5" = new-session ] && [ -f lost-create ]; then
+    "$REAL_TMUX" "$@" >/dev/null || exit 1
+    if [ -f replace ]; then
+        "$REAL_TMUX" -N -S "$4" respawn-pane -k -t %0 /bin/cat -u || exit 1
+    fi
+    "$REAL_TMUX" -N -S "$4" display-message -p '#{pane_pid}' > created-pid || exit 1
+    exec sleep 3
+fi
 if [ "$4" = list-panes ] && [ -f fail-first ]; then
     mv fail-first injected
     exit 1
@@ -319,6 +327,48 @@ exec "$REAL_TMUX" "$@"
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
     }
     f
+}
+
+#[tokio::test]
+async fn lost_creation_reply_cancels_only_the_original_waiter() {
+    for replace in [false, true] {
+        let f = delayed_tmux("lost-create");
+        if replace {
+            fs::write(f.0.path().join("replace"), []).unwrap();
+        }
+        assert!(matches!(f.launch().await, Launch::Direct(0)));
+        assert_eq!(f.calls().len(), 1);
+        let pid: i32 = fs::read_to_string(f.0.path().join("created-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        if replace {
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+            let dir = fs::read_dir(f.root())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(
+                Command::new("tmux")
+                    .args(["-N", "-S"])
+                    .arg(dir.join("tmux"))
+                    .arg("kill-server")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        } else {
+            assert!(
+                fs::read_dir(f.root()).unwrap().next().is_none(),
+                "timed-out creation leaked its private server"
+            );
+            until(|| unsafe { libc::kill(pid, 0) } != 0).await;
+        }
+    }
 }
 
 #[tokio::test]

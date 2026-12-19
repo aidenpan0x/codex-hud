@@ -51,9 +51,21 @@ pub async fn recover(store: &Store, client: Option<ClientId>) -> Result<Recovery
     }
 }
 
+fn successor(store: &Store) -> Result<UnixStream> {
+    background(
+        Command::new(env::current_exe()?)
+            .arg("__recover")
+            .arg(store.control()),
+    )
+}
+
 async fn reconnect(store: &Store, client: Option<ClientId>) -> Result<Recovery> {
     loop {
         if let Some(code) = check(store)? {
+            // Deliver immediately, even if a crashed owner left work behind.
+            if store.claim().is_ok() {
+                let _ = successor(store);
+            }
             return Ok(Recovery::ResultCode(code));
         }
         // The lock must never cross exec. Only the helper's own claim grants
@@ -61,11 +73,7 @@ async fn reconnect(store: &Store, client: Option<ClientId>) -> Result<Recovery> 
         let socket = match store.claim() {
             Ok(owner) => {
                 drop(owner);
-                background(
-                    Command::new(env::current_exe()?)
-                        .arg("__recover")
-                        .arg(store.control()),
-                )
+                successor(store)
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 UnixStream::connect(store.control()).await

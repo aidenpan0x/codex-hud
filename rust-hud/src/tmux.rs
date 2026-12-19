@@ -181,12 +181,13 @@ impl Tmux {
         helper(argv)?;
         // Install retention and hooks on the same command queue as creation,
         // before the event loop can reap even an immediately exiting child.
+        const CREATED: &str = "#{session_id} #{window_id} #{pane_id} #{pane_pid}";
         let mut cmd = client(socket, true);
         cmd.args([
             "new-session",
             "-dP",
             "-F",
-            "#{session_id} #{window_id} #{pane_id} #{pane_pid}",
+            CREATED,
             "-x",
             &width.to_string(),
             "-y",
@@ -194,8 +195,10 @@ impl Tmux {
             "--",
         ])
         .args(argv)
-        .args([";", "set", "-p", "remain-on-exit", "on"])
         .args([";", "set", "-s", "@hud", marker])
+        // Preserve the original PID even if the client loses its reply.
+        .args([";", "set", "-sF", "@hud_created", CREATED])
+        .args([";", "set", "-p", "remain-on-exit", "on"])
         .args([";", "set", "-s", "exit-unattached", "off"])
         .args([";", "set", "-g", "destroy-unattached", "off"])
         .args([";", "set", "-g", "status", "off"])
@@ -223,6 +226,23 @@ impl Tmux {
             cmd.args([";", "set-hook", "-g", hook, "wait-for -S hud"]);
         }
         let output = run(&mut cmd)?;
+        Self::created(socket, marker, &output)
+    }
+
+    pub(crate) fn pending_waiter(store: &crate::store::Store) -> Result<Self> {
+        store.check_sockets()?;
+        let socket = store.tmux();
+        let key = identity(&socket)?;
+        let output = run(client(&socket, false).args(["show-options", "-sv", "@hud_created"]))?;
+        let waiter = Self::created(&socket, store.id(), &output)?;
+        if waiter.identity != key {
+            return Err(invalid());
+        }
+        waiter.inspect()?;
+        Ok(waiter)
+    }
+
+    fn created(socket: &Path, marker: &str, output: &str) -> Result<Self> {
         let [session, window, upper, pid] = output.split_whitespace().collect::<Vec<_>>()[..]
         else {
             return Err(invalid());

@@ -231,10 +231,10 @@ impl Drop for Fixture {
 
 // Exercise the shipped stdio role as a second candidate, including its real
 // registration, asynchronous claim and ACK-gated native response.
-struct Peer(Child, BufReader<std::process::ChildStdout>);
+struct Peer(Child, std::sync::mpsc::Receiver<std::io::Result<String>>);
 impl Peer {
     fn new(f: &Fixture) -> Result<Self> {
-        let mut child = Command::new(f.file("codex/codex-hud-rs"))
+        let child = Command::new(f.file("codex/codex-hud-rs"))
             .env_clear()
             .current_dir(f.home.path())
             .env("HOME", f.home.path())
@@ -244,8 +244,19 @@ impl Peer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        Ok(Self::from_child(child))
+    }
+    fn from_child(mut child: Child) -> Self {
         let reader = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self(child, reader))
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            for line in reader.lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(child, rx)
     }
     fn read(&mut self) -> String {
         let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://codex-hud/footer","_meta":{"com.openai/codex-statusline-state":{
@@ -253,8 +264,11 @@ impl Peer {
             "account":{"rate_limits":[{"limit_id":"codex","primary_limit":{"used_percent":100,"window_minutes":300}}]}
         }}}});
         writeln!(self.0.stdin.as_mut().unwrap(), "{req}").unwrap();
-        let mut line = String::new();
-        self.1.read_line(&mut line).unwrap();
+        let line = match self.1.recv_timeout(Duration::from_secs(2)) {
+            Ok(line) => line.unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("MCP response timed out"),
+            Err(_) => panic!("MCP provider closed stdout"),
+        };
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         v["result"]["contents"][0]["text"]
             .as_str()
@@ -267,6 +281,52 @@ impl Drop for Peer {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+#[should_panic(expected = "MCP response timed out")]
+fn stalled_partial_reply_has_a_deadline() {
+    let child = Command::new("/bin/sh")
+        .args(["-c", r#"read -r req; printf '{"result":'; exec sleep 4"#])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    Peer::from_child(child).read();
+}
+
+#[test]
+#[ignore = "isolated account labels and private tmux server"]
+fn filtered_peer_uses_launcher_home() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let f = Fixture::new(true)?;
+    fs::create_dir(f.file("custom"))?;
+    for (home, label) in [(".codex", "foreign"), ("custom", "selected")] {
+        let claim = URL_SAFE_NO_PAD.encode(format!(r#"{{"email":"{label}@example.test"}}"#));
+        let auth = serde_json::json!({"auth_mode":"chatgpt","tokens":{"id_token":format!("fake.{claim}.test")}});
+        fs::write(f.file(home).join("auth.json"), auth.to_string())?;
+    }
+    fs::write(
+        f.file("hud.json"),
+        r#"{"display":{"showAuth":true,"showAuthUser":true}}"#,
+    )?;
+    let mut t = f.shell("CODEX_HOME=$HOME/custom CODEX_HUD_CONFIG=$HOME/hud.json codex-hud-rs")?;
+    f.ready(&mut t);
+    let mut peer = Peer::new(&f)?;
+    wait(
+        || {
+            t.drain();
+            peer.read();
+            let panel = f.capture("%1");
+            assert!(!panel.contains("foreign"), "provider used another home");
+            panel.contains("selected")
+        },
+        "launcher account label",
+    );
+    t.send(b"\x03");
+    assert_eq!(t.finish().0, 42);
+    f.cleaned();
+    Ok(())
 }
 
 #[test]

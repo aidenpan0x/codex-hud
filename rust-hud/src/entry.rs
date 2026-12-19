@@ -148,12 +148,17 @@ fn terminal_size() -> (u16, u16) {
     }
 }
 
+pub(crate) fn codex_home(cwd: &Path) -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".codex").into_os_string()))
+        .filter(|h| !h.is_empty())
+        .map(|h| cwd.join(h))
+}
+
 impl Invocation {
     /// Pass only the original Codex arguments (excluding argv[0]).
     pub fn current(entry: Entry, args: Vec<OsString>, capabilities: Capabilities) -> Result<Self> {
         let cwd = env::current_dir()?;
-        let home = env::var_os("CODEX_HOME")
-            .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".codex").into_os_string()));
         Ok(Self {
             entry,
             args,
@@ -166,9 +171,7 @@ impl Invocation {
             size: terminal_size(),
             inside_tmux: env::var_os("TMUX").is_some() || env::var_os("TMUX_PANE").is_some(),
             tmux_found: lookup("tmux", &cwd).is_some(),
-            provider: home
-                .filter(|h| !h.is_empty())
-                .map_or(Provider::Unknown, |h| Provider::load(&cwd.join(h), &cwd)),
+            provider: codex_home(&cwd).map_or(Provider::Unknown, |h| Provider::load(&h, &cwd)),
             cwd,
             capabilities,
         })
