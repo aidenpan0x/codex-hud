@@ -295,3 +295,54 @@ exit 42
         }
     }
 }
+
+#[test]
+fn path_skips_programs_only_executable_by_others() {
+    if env::var_os("HUD_PATH_WORKER").is_some() {
+        let i = Invocation::current(Entry::Auto, vec![], READY).unwrap();
+        let usable = i.cwd.join("usable");
+        assert_eq!(
+            (i.cli.as_ref(), i.tmux_found),
+            (Some(&usable.join("codex")), false)
+        );
+        assert_eq!(direct(&i).unwrap(), 42);
+        symlink(usable.join("codex"), usable.join("tmux")).unwrap();
+        assert!(
+            Invocation::current(Entry::Auto, vec![], READY)
+                .unwrap()
+                .tmux_found
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let denied = root.path().join("denied");
+    let usable = root.path().join("usable");
+    fs::create_dir(&denied).unwrap();
+    fs::create_dir(&usable).unwrap();
+    for (program, mode) in [
+        (denied.join("codex"), 0o601),
+        (denied.join("tmux"), 0o601),
+        (usable.join("codex"), 0o700),
+    ] {
+        fs::write(&program, "#!/bin/sh\nexit 42\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    // A privileged test runner may still be allowed to execute a 0601 file.
+    if Command::new(denied.join("codex")).status().is_ok() {
+        return;
+    }
+    let observed = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "path_skips_programs_only_executable_by_others",
+            "--nocapture",
+        ])
+        .current_dir(root.path())
+        .env_clear()
+        .env("HUD_PATH_WORKER", "1")
+        .env("HOME", root.path())
+        .env("PATH", "denied:usable")
+        .output()
+        .unwrap();
+    assert!(observed.status.success(), "{observed:?}");
+}

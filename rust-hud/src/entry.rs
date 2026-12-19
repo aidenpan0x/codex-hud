@@ -117,8 +117,14 @@ impl Provider {
 }
 
 fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: name owns a NUL-terminated Unix path throughout the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 fn lookup(name: &str, cwd: &Path) -> Option<PathBuf> {
