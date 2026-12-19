@@ -493,12 +493,20 @@ impl Session {
                 }
             }
         }
+        // An orderly CLI exit can close MCP slightly before the upper dies.
+        // Disable immediately, but report only to a still-live attached session.
+        let mut hint_due: Option<Instant> = None;
+        let mut hint_pending = false;
         let mut inspect = true;
         loop {
             if inspect {
                 let t = self.tmux.inspect()?;
                 if t.dead {
                     return Ok(t);
+                }
+                if hint_pending && t.clients > 0 && t.active && !t.extra {
+                    let _ = self.tmux.registration_hint(&t);
+                    hint_pending = false;
                 }
                 inspect = self.apply(LayoutEvent::Targets(&t), now()).await?;
                 if inspect {
@@ -518,7 +526,14 @@ impl Session {
                 }
                 _ = async { sleep_until(self.registration.unwrap()).await }, if self.registration.is_some() => {
                     self.registration = None;
+                    hint_due=Some(Instant::now()+Duration::from_millis(500));
                     LayoutEvent::Disable
+                }
+                _=async{sleep_until(hint_due.unwrap()).await},if hint_due.is_some()=>{
+                    hint_due=None;
+                    hint_pending=true;
+                    inspect=true;
+                    continue
                 }
                 _ = async { sleep_until(due.unwrap()).await }, if due.is_some() => LayoutEvent::Tick,
                 result = async { self.panel.as_mut().unwrap().read().await }, if self.panel.is_some() => {
@@ -591,7 +606,11 @@ impl Session {
                         peer.identified = true;
                         peer.decoder = Decoder::new(Channel::Control,Role::Provider);
                     }
+                    let transport_fault=matches!(msg,Ok(Control::Fault));
                     if !self.provider(id, msg).await { continue }
+                    if !transport_fault && !self.layout.disabled(){
+                        hint_due=Some(Instant::now()+Duration::from_millis(500));
+                    }
                     LayoutEvent::Disable
                 }
             };

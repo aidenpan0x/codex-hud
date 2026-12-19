@@ -58,6 +58,11 @@ async fn terminal_supported() -> bool {
     matches!(tokio::time::timeout(Duration::from_millis(250),check.status()).await,Ok(Ok(exit)) if exit.success())
 }
 
+fn retry(id: &str, reason: &str) -> Result<i32> {
+    eprintln!("Codex HUD {reason}. Try: codex-hud-rs attach {id}");
+    Ok(125)
+}
+
 async fn run(mut args: Vec<OsString>) -> Result<i32> {
     let entry = if args.first().is_some_and(|a| a == "--auto") {
         args.remove(0);
@@ -122,13 +127,15 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
         }
         Route::Hud => match launch::start_with(invocation, &root, &env::current_exe()?).await? {
             Launch::Direct(code) => Ok(code),
-            Launch::Unknown { id } => {
-                eprintln!("Codex HUD launch unconfirmed. Check sessions for {id}");
-                Ok(125)
-            }
+            Launch::Unknown { id } => retry(&id, "launch unconfirmed"),
             Launch::Released { id, control } => {
-                let store = Store::open(&root, &id)?;
-                session::join(&store, control).await
+                let Ok(store) = Store::open(&root, &id) else {
+                    return retry(&id, "session unavailable");
+                };
+                match session::join(&store, control).await {
+                    Ok(code) => Ok(code),
+                    Err(_) => retry(&id, "attach failed"),
+                }
             }
         },
         Route::Reject => Err(ErrorKind::InvalidInput.into()),

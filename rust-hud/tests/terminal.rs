@@ -438,10 +438,11 @@ fn terminal_contract() -> Result<()> {
     assert_eq!(attached.finish().0, 42);
     assert!(fs::read(a.file("input"))?.ends_with(b"\x03"));
     a.cleaned();
+    let mut output = String::new();
     wait(
         || {
-            second.drain();
-            b.show("#{window_panes}") == "1"
+            output += &second.drain();
+            b.show("#{window_panes}") == "1" && output.contains("Check provider registration")
         },
         "late provider registration timeout",
     );
@@ -603,6 +604,59 @@ screen_reader_detection_done = true
             .rev()
             .collect::<String>()
     );
+    f.cleaned();
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated first attach failure and provider exit"]
+fn failed_attach_prints_retry_and_provider_loss_warns() -> Result<()> {
+    let f = Fixture::new(true)?;
+    let tmux = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|p| p.join("tmux"))
+        .find(|p| p.is_file())
+        .unwrap();
+    symlink(tmux, f.file("real-tmux"))?;
+    let shim = f.file("codex/tmux");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+case "$*" in
+    *"attach-session -E"*) if mkdir "$HOME/failed-once" 2>/dev/null; then exit 1; fi ;;
+esac
+exec "$HOME/real-tmux" "$@"
+"#,
+    )?;
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700))?;
+    let (code, output) = f.shell("codex-hud-rs")?.finish();
+    assert_eq!(code, 125);
+    assert!(f.file("failed-once").exists());
+    let id = f.dir().file_name().unwrap().to_str().unwrap().to_string();
+    let retry = format!("codex-hud-rs attach {id}");
+    assert!(output.contains(&retry), "{output}");
+    let mut peer = Peer::new(&f)?;
+    let pid = f.show("#{pane_pid}");
+    let mut t = f.shell(&retry)?;
+    assert_eq!(f.ready(&mut t), pid);
+    wait(
+        || {
+            t.drain();
+            peer.read() == "null"
+        },
+        "provider ACK",
+    );
+    drop(peer);
+    let mut out = String::new();
+    wait(
+        || {
+            out += &t.drain();
+            out.contains("Check provider registration") && f.show("#{window_panes}") == "1"
+        },
+        "provider loss hint",
+    );
+    f.verify(&pid);
+    t.send(b"\x03");
+    assert_eq!(t.finish().0, 42);
     f.cleaned();
     Ok(())
 }

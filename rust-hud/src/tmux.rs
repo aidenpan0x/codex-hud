@@ -468,6 +468,18 @@ impl Tmux {
         Ok(targets)
     }
 
+    pub(crate) fn registration_hint(&self, target: &Targets) -> Result<()> {
+        run(self.command()?.args([
+            "display-message",
+            "-t",
+            &target.upper,
+            "-d",
+            "4000",
+            "Codex HUD: Check provider registration",
+        ]))?;
+        Ok(())
+    }
+
     pub(crate) fn rearm(&self) -> Result<()> {
         self.inspect()?;
         // Reinstall the private death hook before the successor's readback.
