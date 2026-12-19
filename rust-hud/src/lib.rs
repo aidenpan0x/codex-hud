@@ -1,6 +1,7 @@
 pub mod codex;
 pub mod delivery;
 pub mod entry;
+pub mod layout;
 pub mod metrics;
 pub mod ownership;
 pub mod panel;
