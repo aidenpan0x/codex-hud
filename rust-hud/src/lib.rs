@@ -6,6 +6,7 @@ pub mod layout;
 pub mod metrics;
 pub mod ownership;
 pub mod panel;
+pub mod performance;
 pub mod provider;
 pub mod recovery;
 pub mod session;
