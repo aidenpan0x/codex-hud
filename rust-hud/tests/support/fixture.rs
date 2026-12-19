@@ -123,7 +123,7 @@ impl Fixture {
         assert!(store.claim().is_err());
         until(|| !self.calls().is_empty()).await;
         assert_eq!(self.calls(), [r.upper_pid]);
-        (store, control)
+        (store, control.socket)
     }
 }
 impl Drop for Fixture {

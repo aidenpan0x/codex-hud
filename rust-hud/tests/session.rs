@@ -233,6 +233,8 @@ async fn launch_detach_and_two_real_clients() -> anyhow::Result<()> {
         }
     })
     .await?;
+    sleep(Duration::from_millis(3200)).await;
+    assert!(winner.try_wait()?.is_none());
     assert_eq!(store.load()?.upper_pid, pid);
     assert_eq!(f.calls(), [pid]);
     fs::write(f.0.path().join("exit42"), [])?;
@@ -314,6 +316,75 @@ async fn actual_client_blocks_fresh_reservation_without_launcher() -> anyhow::Re
     external.wait()?;
     let _ = drain.join().unwrap();
     fs::remove_file(f.0.path().join("hold"))?;
+    finished(&store).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_initial_grant_cannot_attach_late() -> anyhow::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("hold");
+    let spawn = |id: Option<&str>, rows| -> anyhow::Result<_> {
+        let pty = native_pty_system().openpty(PtySize {
+            rows,
+            cols: 100,
+            ..Default::default()
+        })?;
+        let mut cmd = CommandBuilder::new(examples().join("launch_driver"));
+        cmd.env("TERM", "xterm-256color");
+        if id.is_none() {
+            cmd.env(
+                "PATH",
+                format!("{}:{}", f.0.path().display(), std::env::var("PATH")?),
+            );
+        }
+        cmd.cwd(f.0.path());
+        cmd.arg(if id.is_some() { "attach" } else { "start" });
+        cmd.arg(f.root());
+        if let Some(id) = id {
+            cmd.arg(id);
+        }
+        let child = pty.slave.spawn_command(cmd)?;
+        let mut reader = pty.master.try_clone_reader()?;
+        let output = std::thread::spawn(move || {
+            let mut output = vec![];
+            let _ = reader.read_to_end(&mut output);
+            output
+        });
+        Ok((child, output))
+    };
+
+    let script = f.0.path().join("tmux");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+PATH=${PATH#*:}
+if [ "$4" = attach-session ]; then
+    trap '' TERM
+    touch delayed
+    while [ ! -f release ]; do sleep 0.01; done
+    trap - TERM
+fi
+exec tmux "$@"
+"#,
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    let (mut first, _output) = spawn(None, 30)?;
+    until(|| f.0.path().join("delayed").exists()).await;
+    let id = session::list(&f.root())?.remove(0).id;
+    let store = Store::open(&f.root(), &id)?;
+    sleep(Duration::from_millis(3100)).await;
+    until(|| session::list(&f.root()).unwrap()[0].status == Status::Available).await;
+    let (mut second, _output2) = spawn(Some(&id), 40)?;
+    let clients = || tmux(&store, &["list-clients", "-F", "#{client_height}"]);
+    until(|| clients() == "40").await;
+    fs::write(f.0.path().join("release"), [])?;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(clients(), "40");
+    assert!(first.try_wait()?.is_some_and(|code| !code.success()));
+    fs::remove_file(f.0.path().join("hold"))?;
+    assert_eq!(second.wait()?.exit_code(), 0);
     finished(&store).await;
     Ok(())
 }

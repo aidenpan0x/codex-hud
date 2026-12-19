@@ -13,7 +13,7 @@ use std::{
     env, fs,
     future::pending,
     io::{self, ErrorKind, Result},
-    os::fd::AsFd,
+    os::fd::{AsFd, AsRawFd},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -63,6 +63,14 @@ pub async fn supervise(owner: Owner, control: UnixListener) -> Result<()> {
 
 fn inherited() -> Result<UnixStream> {
     let fd = io::stdin().as_fd().try_clone_to_owned()?;
+    // The supervisor inherits this socket on fd 0. Leave exactly one reference
+    // to it so expiring the initial reservation also disconnects the launcher.
+    let null = fs::File::open("/dev/null")?;
+    // SAFETY: this single-threaded helper owns stdin. dup2 atomically restores
+    // a valid descriptor at fd 0 and closes the inherited socket reference.
+    if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
     let socket = std::os::unix::net::UnixStream::from(fd);
     socket.set_nonblocking(true)?;
     UnixStream::from_std(socket)
@@ -415,7 +423,12 @@ impl Session {
                     let t = self.tmux.inspect()?;
                     if t.dead { return Ok(t); }
                     self.expires = None;
-                    if t.clients == 0 { self.forget_launcher(); }
+                    if t.clients == 0 {
+                        if let Some(peer) = &mut self.launcher {
+                            let _ = send(&mut peer.socket, Control::Deny).await;
+                        }
+                        self.forget_launcher();
+                    }
                     continue
                 }
                 result = async { self.launcher.as_mut().unwrap().read().await }, if self.launcher.is_some() => {

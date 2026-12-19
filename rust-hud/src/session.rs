@@ -1,6 +1,6 @@
 //! Foreground client and privacy-preserving session summaries.
 use crate::{
-    launch::{invalid, receive, send},
+    launch::{Handoff, invalid, receive, send},
     store::{State, Store, runtime_root},
     tmux::Tmux,
     wire::{Channel, Control, Decoder, Role},
@@ -14,7 +14,7 @@ use std::{
 use tokio::{
     net::UnixStream,
     process::{Child, Command},
-    time::timeout,
+    time::{Instant, sleep_until, timeout},
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -114,8 +114,14 @@ async fn lost(store: &Store, client: Option<&mut Child>) -> Result<i32> {
 
 /// The initial launcher already has a reservation on its inherited socket.
 /// Both callers confirm it immediately before starting the tmux client.
-pub async fn join(store: &Store, mut control: UnixStream) -> Result<i32> {
-    let mut decoder = Decoder::new(Channel::Control, Role::Supervisor);
+pub async fn join(store: &Store, control: impl Into<Handoff>) -> Result<i32> {
+    let Handoff {
+        socket: mut control,
+        pending,
+    } = control.into();
+    let mut release_pending = pending.is_some();
+    let mut decoder = pending.unwrap_or_else(|| Decoder::new(Channel::Control, Role::Supervisor));
+    let mut deadline = Some(Instant::now() + Duration::from_secs(3));
     if send(&mut control, Control::Attach).await.is_err() {
         return lost(store, None).await;
     }
@@ -127,9 +133,20 @@ pub async fn join(store: &Store, mut control: UnixStream) -> Result<i32> {
                 Ok(msg) => msg,
                 Err(_) => return lost(store,client.as_mut()).await,
             },
-            _ = tokio::time::sleep(Duration::from_secs(3)), if client.is_none() => return lost(store,None).await,
+            _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                let Some(child) = &mut client else {return lost(store,None).await};
+                // Another client can have been admitted after our grant expired.
+                // Check this child, never just the session's client count.
+                if child.id().is_some_and(|pid| matches!(Tmux::attached(store,pid), Ok(false))) {
+                    let _ = child.kill().await;
+                    return lost(store,None).await
+                }
+                deadline = None;
+                continue;
+            }
             status = async {client.as_mut().unwrap().wait().await}, if client.is_some() => {
                 client = None;
+                deadline = Some(Instant::now()+Duration::from_secs(3));
                 detached = Some(status?.success());
                 if send(&mut control,Control::ClientGone).await.is_err() {
                     return lost(store,None).await
@@ -138,6 +155,9 @@ pub async fn join(store: &Store, mut control: UnixStream) -> Result<i32> {
             }
         };
         match message {
+            Control::Released if release_pending && client.is_none() && detached.is_none() => {
+                release_pending = false;
+            }
             Control::Grant if client.is_none() && detached.is_none() => {
                 let Ok(target) = Tmux::recorded_upper(store) else {
                     // A fast exit may already be queued ahead of cleanup.
@@ -145,7 +165,10 @@ pub async fn join(store: &Store, mut control: UnixStream) -> Result<i32> {
                     let _ = send(&mut control, Control::ClientGone).await;
                     continue;
                 };
-                if target.dead || target.clients != 0 {
+                if target.dead
+                    || target.clients != 0
+                    || deadline.is_some_and(|at| Instant::now() >= at)
+                {
                     detached = Some(false);
                     let _ = send(&mut control, Control::ClientGone).await;
                     continue;
@@ -166,7 +189,12 @@ pub async fn join(store: &Store, mut control: UnixStream) -> Result<i32> {
                         .spawn()?,
                 );
             }
-            Control::Deny => return Err(ErrorKind::WouldBlock.into()),
+            Control::Deny => {
+                if let Some(child) = &mut client {
+                    let _ = child.kill().await;
+                }
+                return Err(ErrorKind::WouldBlock.into());
+            }
             Control::Detached if detached == Some(true) => {
                 eprintln!("Detached. Session {}", store.id());
                 return Ok(0);

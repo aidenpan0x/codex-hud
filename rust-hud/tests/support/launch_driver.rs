@@ -24,6 +24,63 @@ async fn main() -> std::io::Result<()> {
             std::thread::sleep(Duration::from_secs(4));
             Ok(())
         }
+        "__supervise"
+            if Path::new("late-reply").exists() || Path::new("partial-reply").exists() =>
+        {
+            use codex_hud_rs::store::{Record, State, Store};
+            use std::os::fd::AsFd;
+            let dir = socket.parent().unwrap();
+            let id = dir.file_name().unwrap().to_str().unwrap();
+            let store = Store::open(dir.parent().unwrap(), id)?;
+            let owner = store.claim()?;
+            let _server = tokio::net::UnixListener::bind(store.tmux())?;
+            let mut stream = std::io::stdin().lock();
+            stream.read_until(b'\n', &mut vec![])?;
+            let mut peer = std::fs::File::from(stream.as_fd().try_clone_to_owned()?);
+            peer.write_all(
+                &Frame::Control {
+                    message: Control::Prepared,
+                }
+                .encode()?,
+            )?;
+            stream.read_until(b'\n', &mut vec![])?;
+            owner.save(&Record {
+                id: id.into(),
+                tmux: store.tmux(),
+                session: "$0".into(),
+                window: "@0".into(),
+                upper: "%0".into(),
+                upper_pid: 1,
+                panel: None,
+                state: State::Released,
+            })?;
+            let release = Frame::Control {
+                message: Control::Released,
+            }
+            .encode()?;
+            let split = if Path::new("partial-reply").exists() {
+                release.len() / 2
+            } else {
+                0
+            };
+            peer.write_all(&release[..split])?;
+            std::thread::sleep(Duration::from_millis(1200));
+            stream.read_until(b'\n', &mut vec![])?;
+            owner.save_result(42)?;
+            peer.write_all(
+                &[
+                    &release[split..],
+                    &Frame::Control {
+                        message: Control::End(42),
+                    }
+                    .encode()?,
+                ]
+                .concat(),
+            )?;
+            let mut receipt = vec![];
+            stream.read_until(b'\n', &mut receipt)?;
+            std::fs::write("receipt", receipt)
+        }
         "__supervise" if Path::new("lose").exists() => {
             let mut stream = std::io::stdin().lock();
             stream.read_until(b'\n', &mut vec![])?;

@@ -365,3 +365,27 @@ async fn multiple_death_notifications_remove_the_upper_once() {
     let removals = fs::read_to_string(f.0.path().join("removed")).unwrap();
     assert_eq!(removals.lines().filter(|pane| *pane == upper).count(), 1);
 }
+
+async fn delayed_handoff(flag: &str) {
+    let f = Fixture::new(flag);
+    let Launch::Released { id, control } = f.launch().await else {
+        panic!("lost committed release")
+    };
+    let store = Store::open(&f.root(), &id).unwrap();
+    let result = codex_hud_rs::session::join(&store, control).await;
+    assert_eq!(result.ok(), Some(42));
+    until(|| f.0.path().join("receipt").exists()).await;
+    assert_eq!(
+        fs::read(f.0.path().join("receipt")).unwrap(),
+        frame(Control::Receipt)
+    );
+    assert!(f.calls().is_empty());
+}
+#[tokio::test]
+async fn late_release_before_end() {
+    delayed_handoff("late-reply").await;
+}
+#[tokio::test]
+async fn partial_release_before_end() {
+    delayed_handoff("partial-reply").await;
+}

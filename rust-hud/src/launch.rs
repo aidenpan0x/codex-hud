@@ -29,9 +29,33 @@ use tokio::{
 #[derive(Debug)]
 pub enum Launch {
     Direct(i32),
-    Released { id: String, control: UnixStream },
+    Released { id: String, control: Handoff },
     Unknown { id: String },
 }
+/// A timed-out release reply may have supplied part of a frame. The buffered
+/// bytes belong to this socket until join consumes the acknowledgement.
+pub struct Handoff {
+    pub socket: UnixStream,
+    pub(crate) pending: Option<Decoder>,
+}
+
+impl std::fmt::Debug for Handoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handoff")
+            .field("waiting_for_release", &self.pending.is_some())
+            .finish()
+    }
+}
+
+impl From<UnixStream> for Handoff {
+    fn from(socket: UnixStream) -> Self {
+        Self {
+            socket,
+            pending: None,
+        }
+    }
+}
+
 pub(crate) const PREPARE: Duration = Duration::from_secs(3);
 pub(crate) const MAX: u64 = 65536;
 
@@ -94,21 +118,24 @@ pub async fn start_with(i: Invocation, root: &Path, helper: &Path) -> Result<Lau
     };
     // From this point a partial write or a lost reply can never run direct.
     let id = store.id().to_owned();
+    let mut decoder = Decoder::new(Channel::Control, Role::Supervisor);
     let request = async {
         send(&mut control, Control::Release).await?;
-        receive(
-            &mut control,
-            &mut Decoder::new(Channel::Control, Role::Supervisor),
-        )
-        .await
+        receive(&mut control, &mut decoder).await
     };
-    if matches!(
+    let acknowledged = matches!(
         timeout(Duration::from_secs(1), request).await,
         Ok(Ok(Control::Released))
-    ) || store
-        .load()
-        .is_ok_and(|r| matches!(r.state, State::Released | State::Exited))
+    );
+    if acknowledged
+        || store
+            .load()
+            .is_ok_and(|r| matches!(r.state, State::Released | State::Exited))
     {
+        let control = Handoff {
+            socket: control,
+            pending: (!acknowledged).then_some(decoder),
+        };
         Ok(Launch::Released { id, control })
     } else {
         Ok(Launch::Unknown { id })

@@ -259,6 +259,21 @@ impl Tmux {
         .inspect()
     }
 
+    pub(crate) fn attached(store: &crate::store::Store, pid: u32) -> Result<bool> {
+        let t = Self::recorded_upper(store)?;
+        if t.clients == 0 {
+            return Ok(false);
+        }
+        let rows = run(client(&store.tmux(), false).args([
+            "list-clients",
+            "-t",
+            &t.session,
+            "-F",
+            "#{client_pid}",
+        ]))?;
+        Ok(rows.lines().any(|row| row.parse() == Ok(pid)))
+    }
+
     pub(crate) fn gone(&self) -> bool {
         match identity(&self.socket) {
             Err(e) => e.kind() == ErrorKind::NotFound,
