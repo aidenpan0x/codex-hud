@@ -1,160 +1,168 @@
 # Codex HUD
 
-[中文说明](README.zh.md) · [Install](#install-the-compact-footer) · [Configure](#configuration) · [Troubleshoot](#troubleshooting) · [Update or uninstall](#update-or-uninstall) · [MIT license](LICENSE)
+[中文说明](README.zh.md) · [Install](#install) · [Sessions](#sessions) · [Configure](#configuration) · [Troubleshoot](#troubleshooting) · [Update or uninstall](#update-or-uninstall) · [MIT license](LICENSE)
 
-See your model, project, quotas and session statistics below the Codex CLI prompt. The compact footer keeps the summary and details in one terminal. It pairs fields on wide screens and wraps them on narrow ones. Press **F8** to cycle through pages when space is limited.
+Codex HUD is a Rust launcher for the Codex CLI. It starts a private tmux session with Codex in the upper pane and your model, quotas, Git status and session statistics below. Focus stays in Codex. Press **F8** to cycle through pages.
+
+Here are a few sample rows from a wide terminal.
 
 ```text
-◈ Model   [GPT-Demo ◑ high] │ Standard │ Daybreak off │ ● working
-⑂ Project /workspace/demo │ openai │ v0.179.0
+◈ Model   [GPT-Demo ◑ high]
+⑂ Project /workspace/demo
 ◷ Usage   5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
-⑂ Git     git:(main* ↑1 [+33 -43]) │              ◌ Context █░░░░░░░░░░░░░░░░░░░ 3% (9k/258k) used
-ⓘ Tokens  ↓ 79,400 in │ ↑ 371 out │ 79,771 total  ⓘ Cache   read 70,000 │ write 0 │ other 9,400 │ hit 88.2%
-ⓘ Session Refine the footer                       ⓘ Thread  fixture-a │ standard │ UI v1
-ⓘ Access  Workspace │ FS restricted               ⓘ Review  on-request │ reviewer user
-ⓘ Time    — │ age — │ last turn —                 ⓘ Turns   — turns │ active — │ avg — out/s
-ⓘ Tools   shell — │ edits — │ search —            ⓘ Agents  spawned —   ⓘ MCP  calls —   ⓘ Skills  invocations —
-ⓘ Tasks   plans —                                 ⓘ Cost    USD — │ credits —
+⑂ Git     git:(main* ↑1 [+33 -43]) │                    ◌ Context █░░░░░░░░░░░░░░░░░░░ 3% used (9000/300000)
+ⓘ Tokens  ↓ 79400 in │ ↑ 371 out │ 79771 total          ⓘ Cache   read 70000 │ write 0 │ other 9400 │ hit 88%
+ⓘ Session Refine the footer                             ⓘ Thread  fixture-a
 ```
 
-Sample values. **Context shows tokens used. Usage shows quota remaining.** The weekly quota stays visible when the five-hour quota runs out. A `↻` marks the next reset. A dash (`—`) means the data is unavailable.
+By default, **Usage shows quota remaining and Context shows tokens used**. The five-hour and weekly quotas appear separately. A `↻` marks the next reset. A dash (`—`) means the value is unavailable.
 
-## Install the compact footer
+## Install
 
-Use Git, Node.js 22.18+, tmux, a Codex CLI with custom status line providers and a terminal at least 16 rows tall. Tested with Codex CLI 0.179.0 and Node.js 26. You can skip the build, `npm install`, manual MCP registration and `/statusline`.
+These instructions cover macOS. The tested setup uses Apple Silicon, Rust 1.100.1, tmux 3.8a and Codex CLI 0.179.0. You need Git, Xcode Command Line Tools, a recent stable Rust toolchain with Cargo and Rust 2024 support, and a Codex CLI that supports custom status line providers.
 
-For a fresh installation, run these commands in zsh. If you already have a checkout, see [Update or uninstall](#update-or-uninstall).
+**Install tmux separately.** If you use Homebrew and need tmux, run `brew install tmux`. Open a terminal outside tmux with at least 16 rows and check your environment.
 
 ```sh
-git clone https://github.com/aidenpan0x/codex-hud.git "$HOME/.local/share/codex-hud"
-cd "$HOME/.local/share/codex-hud"
-./install.sh --zsh
+command codex --version
+tmux -V
+cargo --version
+tput lines
 ```
 
-**Open a new terminal tab**, enter your project and run `codex`. Look for Model, Project and Usage followed by the details. Restarting Codex in an existing tab leaves the old zsh configuration in memory.
+For a fresh installation, run the following commands. If you already have a checkout, run just the last line from its root and adjust the checkout paths below.
 
-| Task | Run from your project |
+```sh
+git clone https://github.com/aidenpan0x/codex-hud.git "$HOME/src/codex-hud" &&
+cd "$HOME/src/codex-hud" &&
+cargo install --locked --path . --root "$HOME/.local/opt/codex-hud"
+```
+
+Enable the launcher in the current shell. The session list can be empty on first use.
+
+```sh
+export PATH="$HOME/.local/opt/codex-hud/bin:$PATH"
+codex-hud-rs sessions
+```
+
+Enter your project directory and run **`codex-hud-rs`**. Look for the Codex prompt above the HUD. Cargo installs only `codex-hud-rs`. It leaves your shell configuration alone and creates no `codex-hud` alias.
+
+The launcher passes `--no-daemon` and MCP status line settings to that Codex process. You can skip manual MCP registration, `/statusline` selection and edits to `~/.codex/config.toml`.
+
+### Optional automatic startup in zsh
+
+To start the HUD when you type `codex`, add these lines to `${ZDOTDIR:-$HOME}/.zshrc`, keep the checkout in place and open a new tab. For manual startup only, add just the first line to your shell's startup file.
+
+```zsh
+export PATH="$HOME/.local/opt/codex-hud/bin:$PATH"
+source "$HOME/src/codex-hud/integration/hud.zsh"
+```
+
+The [zsh integration](integration/hud.zsh) preserves existing `codex` aliases and functions. Automatic startup supports interactive `codex`, `codex resume` and `codex fork`. To select a model, run `codex-hud-rs -m MODEL_ID` with an available model ID. Use `command codex` to bypass the function once.
+
+If you're migrating from the old launcher, replace any block in `.zshrc` that still loads `codex/hud.zsh` to avoid a function name conflict. If you manually registered the old MCP server, verify its path before removing settings that point to a deleted script.
+
+## Sessions
+
+| Goal | Action |
 | --- | --- |
-| Start immediately in an existing tab or another shell | `~/.local/bin/codex-hud` |
-| Enable automatic startup in the current zsh tab | `source "$HOME/.local/share/codex-hud/codex/hud.zsh"`, then `codex` |
-| Continue the last session | `~/.local/bin/codex-hud resume --last` |
-| Pass options such as a model selection | `~/.local/bin/codex-hud -m MODEL_ID`, replacing `MODEL_ID` with an available model |
-| Bypass the zsh function once | `command codex` |
+| Detach and leave Codex running | Press **Ctrl+B**, release, then press lowercase **d** |
+| List HUD sessions | Run `codex-hud-rs sessions` outside tmux |
+| Reattach to the same process | Run `codex-hud-rs attach ID` with the HUD session ID from the list |
+| Start a new CLI for the last conversation | Run `codex-hud-rs resume --last` in your project |
+| End the session | Exit Codex in the upper pane |
 
-### What the installer changes
+The launcher prints session states in Chinese. Choose **可接回** (available) to reattach. **使用中** (busy) means a client is connected or attaching. Detach the original client first. For **需恢复管理** (unmanaged), try `attach` to recover supervision. **已失效** (expired) means the process ended or the session could not be verified.
 
-- The [installer](install.sh) copies the [full configuration example](codex/local.example.json) to `codex/local.json` in the checkout. It preserves an existing file.
-- It links `~/.local/bin/codex-hud` to `codex/codex-hud.mjs` in the checkout. Keep that directory in place. Use `codex-hud` directly if `~/.local/bin` is on your `PATH`.
-- With `--zsh`, it backs up an existing `~/.zshrc` and appends the [zsh function](codex/hud.zsh) once. It uses `.zshrc` under `ZDOTDIR` if you exported that variable. Existing aliases and functions named `codex` take precedence. Only interactive launches with bare `codex`, `codex resume` or `codex fork` automatically use the footer. Calls such as `codex exec` go to the original CLI.
-- For other shells or to leave shell configuration untouched, run `./install.sh` instead. Both options leave `~/.codex/config.toml` untouched.
-
-The launcher starts a private tmux server and runs `codex --no-daemon`. A per-launch Unix socket carries the rendered content. When the panel receives it, Codex suppresses duplicate HUD rows in the native footer. Exiting Codex closes the panel. Existing tmux sessions are unchanged.
+The runtime directory defaults to `/private/tmp/codex-hud-<UID>`, where UID is your numeric user ID. To override it, set `CODEX_HUD_RUNTIME_DIR` to a short absolute path with directory permissions `0700`. Use the same directory when starting, listing and reattaching to sessions.
 
 ## Configuration
 
-With the installation path above, edit `~/.local/share/codex-hud/codex/local.json` and restart the HUD. Add only the [defaults](codex/config.json) you want to override. Merge this example into the existing file to keep the other display settings.
+The HUD runs with built-in defaults. It looks for `codex/local.json` relative to the directory containing the real executable, following symlinks. To keep settings elsewhere, set an absolute path before starting the HUD.
+
+```sh
+export CODEX_HUD_CONFIG="$HOME/.config/codex-hud/local.json"
+mkdir -p "$HOME/.config/codex-hud"
+```
+
+Save this example to `$CODEX_HUD_CONFIG` or merge the fields you want into your existing file. Use UTF-8 JSON up to 64 KiB. Add the `export` line to your shell's startup file to keep the setting across terminals. New sessions load changes. Reattaching keeps the original settings.
 
 ```json
 {
   "pathLevels": 2,
+  "panel": { "height": 5 },
   "display": {
-    "fullPanel": true,
-    "showSessionName": false,
     "usageValue": "remaining",
-    "timeFormat": "both"
+    "timeFormat": "both",
+    "showSessionName": false
   },
-  "colors": { "context": "#68D4EB" }
+  "gitStatus": { "showFileStats": true }
 }
 ```
 
-| Setting | Effect |
+| Option | Effect |
 | --- | --- |
-| `display.fullPanel` | The installation template enables full details. Set this to `false` to restore six rows |
-| `display.usageValue` | `remaining` shows the percentage left. `percent` shows the percentage used |
-| `display.timeFormat` | `both` shows the countdown and reset time. `relative` shows only the countdown |
-| `display.showPromptCache`, `display.showCacheHitRate` | Toggle cache usage and hit rate separately |
-| `display.showTools`, `display.showMcp`, `display.showSkills` | Toggle tool, MCP and skill counts separately |
-| `display.showAuth` | Show the workspace headline when available. Set to `false` to hide both the headline and account label |
-| `display.showAuthUser` | With `showAuth` enabled, add the signed-in user to Project. Off by default |
-| `display.authUserFullEmail` | Include the email domain. The default shows only the part before `@` |
-| `display.authUserLength` | Limit the label to 8 characters by default. Set to `0` to show it in full |
-| `gitStatus.enabled` | Set to `false` to disable Git queries |
+| `panel.height` | Request a height in rows, capped at terminal rows minus 13. Omit for automatic sizing. Terminals with 16–29, 30–44, 45–59 and 60+ rows default to 3, 5, 8 and 10 HUD rows respectively |
+| `display.fullPanel` | On by default. Turning it off hides thread, time, turn, tool and task details, skips history database queries and caps automatic height at 6 rows |
+| `pathLevels` | Set to 1, 2 or 3 to keep that many trailing path components |
+| `display.usageValue` | `remaining` shows quota left, `percent` shows quota used |
+| `display.contextValue` | Choose `both` (default), `percent`, `tokens` or `remaining` |
+| `display.timeFormat` | `relative` (default) shows a countdown, `absolute` shows the reset time and `both` shows both |
+| `gitStatus.enabled`, `gitStatus.showFileStats` | Control Git queries and line counts respectively. Both default to on |
 
-To display the full email, set `showAuth`, `showAuthUser` and `authUserFullEmail` to `true` and `authUserLength` to `0` under `display`. The address will be visible in the terminal and screenshots. When enabled, the HUD reads the email claim from the local ChatGPT ID token in `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). It checks for account changes on each refresh. API key logins and sessions without a readable email have no label. The HUD never renders tokens.
-
-From the checkout, run `npm run preview -- --panel` to preview your settings with [sample data](codex/sample.json). Use `npm run preview -- --inline` to force the full layout for that preview without editing the file.
-
-## Troubleshooting
-
-If you only see shortcut hints, exit Codex and run `~/.local/bin/codex-hud` in your project. If the footer appears, the launcher works. Check whether zsh loaded the function.
-
-```sh
-whence -w codex
-ls -l "$HOME/.local/bin/codex-hud"
-node --version
-tmux -V
-tput lines
-```
-
-| Symptom | What to check |
-| --- | --- |
-| `whence -w codex` prints `codex: command` | Run `./install.sh --zsh` from the checkout and open a new tab. Expect `codex: function` |
-| It prints `function` but the footer is missing | Check for at least 16 terminal rows and a working tmux. Run `type codex` to identify other functions. Use the launcher directly for CLI flags |
-| Only six rows appear or some metrics are missing | The installer preserves old settings. Compare `display.fullPanel` and the other switches with the [template](codex/local.example.json), then relaunch |
-| The installer prints `Refusing to replace` | Inspect the existing file or symlink with the `ls -l` command above. Prefer updating the original checkout. Check what owns the path before changing it |
-| The macOS window still appears | Remove `"--window"` from the old `[mcp_servers.codex-hud]` arguments, exit the old session and use the compact launcher |
-| Some fields show `—` | A new session may have no completed turns. Values Codex does not supply stay unavailable |
-
-## Update or uninstall
-
-Update in the original checkout. The last command also enables automatic startup for users upgrading from an earlier release. Omit `--zsh` for other shells.
-
-```sh
-cd "$HOME/.local/share/codex-hud"
-git pull --ff-only
-./install.sh --zsh
-```
-
-If Git reports conflicting edits, inspect `git status --short` and save your local changes first. The installer keeps `codex/local.json` and skips an existing marked zsh block. To update the function itself, back up `.zshrc` and compare its block with [hud.zsh](codex/hud.zsh).
-
-To uninstall, remove the block from `# Codex HUD:` through `# End Codex HUD` in `.zshrc`. Confirm that `~/.local/bin/codex-hud` points to this checkout before removing just that symlink. Open a new tab. You can keep the checkout and your settings.
-
-## Other display modes
-
-### Native Codex status line
-
-This mode works without tmux. Codex CLI 0.179.0 limits the native footer to four rows including hints. Run these commands from the checkout.
-
-```sh
-codex mcp add codex-hud -- "$(command -v node)" "$PWD/codex/server.mjs"
-command codex
-```
-
-Open `/statusline` and select **Choose a status line provider → Codex HUD**. Keep the checkout in place because the registration uses its absolute path. Choose **Default status line** to switch back. Only manual registrations need `codex mcp remove codex-hud`.
-
-### Native macOS window
-
-Set up the native status line first. Run `npm run build:window` from the checkout with Xcode command line tools installed. Append `"--window"` after the script path in the existing `[mcp_servers.codex-hud]` args array. Enable `display.fullPanel` for full details. Use `command codex` to bypass the zsh function.
-
-The provider opens the companion on the first snapshot and keeps the first three rows in the terminal. Click the terminal icon in the menu bar to hide or reopen the window. It shows Paused after 15 seconds without updates and exits with the provider. Only rendered fields pass through the local pipe. Remove `"--window"` to disable it.
+The [extended example](local.example.json) enables options such as workspace headlines and worktree names that are off by default.
 
 ## Metrics and privacy
 
-The HUD reads the current thread's status from the Codex MCP snapshot. Git queries run in the project directory and are cached for three seconds. Full mode also reads local Codex SQLite metadata for the current thread's timing, event counts, subagent count and goal status. These read-only queries exclude message bodies, tool arguments and outputs.
+- **Git** refreshes at most once every three seconds. `*` marks local changes, including untracked files. ↑ and ↓ count commits ahead of and behind the upstream branch. `[+33 -43]` means 33 lines added and 43 deleted in tracked files compared with `HEAD`, combining staged and unstaged changes. Before the first commit, only staged changes count. Untracked and binary files contribute no lines.
+- **Usage** shows `pace` as the percentage of quota used minus the percentage of the quota window elapsed. A positive value means you're using quota faster than an even pace.
+- **Cache** hit rate divides cache reads by total input. Output speed includes time waiting for tools. Cost and credits come from the session data supplied by Codex.
+- **History** uses read-only queries against local Codex SQLite databases for the current thread's timing, event counts, subagent count and goal status. These queries exclude message bodies, tool arguments and outputs.
+- **Account labels** are off by default. Enable both `showAuth` and `showAuthUser` under `display` to read the email claim from the ChatGPT ID token in `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). The label defaults to the username, limited to eight characters. With `authUserFullEmail: true` and `authUserLength: 0`, the full address will be visible in your terminal and screenshots.
 
-Cache hit rate divides cache reads by total input. Quota pace measures percentage points consumed per hour. Output speed includes time spent waiting for tools. Costs and credits come from the session data supplied by Codex. Counts cover only the events your version records.
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Launcher missing | Run `command -v codex-hud-rs` and check that your shell loaded the `PATH` setting above |
+| The launcher works but `codex` skips the HUD | In zsh, expect `whence -w codex` to print `codex: function`. Use `type codex` to identify the function. Automatic startup respects a different selected status line provider |
+| Only the original Codex UI appears | Try bare `codex-hud-rs` outside tmux in an interactive terminal with at least 16 rows. Pipes, redirection, `exec`, `-c` and unrecognized arguments pass through to the original CLI |
+| The environment looks right but the HUD still doesn't appear | Check for `.codex/config.toml` in the project or its ancestors, a top-level `profile` in user settings or conflicting MCP settings. The launcher defers to Codex if it cannot determine the provider |
+| Only some metrics appear | Enlarge the terminal or press **F8**. The panel collapses below 16 rows. New sessions or missing history can leave values at `—` |
+| Launch fails with exit code 125 | Check `codex-hud-rs sessions` first. If the error includes a session ID, try reattaching before starting another process |
+
+## Update or uninstall
+
+These steps apply to the Cargo installation above. Run `codex-hud-rs sessions` to check for active or detached sessions. Wait for them to finish before replacing or removing the executable.
+
+```sh
+cd "$HOME/src/codex-hud" &&
+git pull --ff-only &&
+cargo install --locked --path . --root "$HOME/.local/opt/codex-hud"
+```
+
+To uninstall, remove the path, configuration variable and zsh integration lines you added to your shell's startup file. Run the following command and open a new terminal. You can keep the checkout and personal settings.
+
+```sh
+cargo uninstall --root "$HOME/.local/opt/codex-hud" codex-hud-rs
+```
 
 ## Development
 
+Run these checks from the repository root.
+
 ```sh
-npm ci
-npm test
-npm run typecheck
-npm run test:codex
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
 ```
 
-The last command requires the Codex CLI on PATH. It launches an isolated app server with a temporary home, checks provider discovery and reads two synthetic thread snapshots. It leaves the user's Codex settings unchanged.
+On macOS with zsh, tmux and the Codex CLI installed, you can also run the isolated terminal integration tests.
+
+```sh
+cargo test --locked --test terminal -- --ignored --test-threads=1
+```
 
 ## Credits
 
-Adapted from [Claude HUD v0.23.0](https://github.com/jarrodwatts/claude-hud/tree/34bd955b6d42937ab6f34e3bee7c6b3deeade1a7) by Jarrod Watts and contributors. This project reuses its formatting, configuration, Git probes and tests. The [Codex adapter](codex/render.mjs) maps thread snapshots into those components and converts the result into Codex UI elements. The upstream MIT notice is retained in [LICENSE](LICENSE).
+Adapted from [Claude HUD](https://github.com/jarrodwatts/claude-hud/tree/34bd955b6d42937ab6f34e3bee7c6b3deeade1a7) by Jarrod Watts and contributors. The original [MIT notice](LICENSE) is retained.
