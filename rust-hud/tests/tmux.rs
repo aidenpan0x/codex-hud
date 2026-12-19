@@ -102,6 +102,7 @@ fn private_server_preserves_exit() -> Result<()> {
     );
     let config = "set -s exit-unattached on\nset -g destroy-unattached on\nset -g mouse on\nbind-key -n F8 display-message conflict\n";
     fs::write(".tmux.conf", config)?;
+    removed_upper_releases_only_panel()?;
     let observed = probe()?;
     assert_eq!(observed.exit_codes, [0, 42, 143]);
     assert!(observed.upper_retained && observed.detached_alive);
@@ -305,4 +306,59 @@ fn probe() -> Result<Observed> {
     // Only remove the already-dead fixture. The external sleep exits on its own.
     tmux(&socket, &["kill-pane", "-t", &initial.upper])?;
     Ok(observed)
+}
+fn removed_upper_releases_only_panel() -> Result<()> {
+    let socket = std::env::current_dir()?.join("lost-upper");
+    let _guard = Fixture(socket.clone());
+    let mut server = Tmux::create_with_upper(
+        &socket,
+        (100, 40),
+        "lostUpper",
+        &command("echo $$ >> lost-starts; exec /bin/sleep 6"),
+    )?;
+    let initial = server.inspect()?;
+    let panel = server.split_panel(5, &command("exec /bin/sleep 6"))?;
+    server.apply(&["bind-key", "-n", "F8", "send-keys", "-t", &panel, "F8"].map(OsString::from))?;
+    assert!(tmux(&socket, &["list-keys", "-T", "root", "F8"])?.contains(&panel));
+    let extra = tmux(
+        &socket,
+        &[
+            "split-window",
+            "-dt",
+            &initial.upper,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "/bin/sleep",
+            "5",
+        ],
+    )?;
+    let starts = fs::read_to_string("lost-starts")?;
+    assert_eq!(starts.trim(), initial.upper_pid.to_string());
+    tmux(&socket, &["kill-pane", "-t", &initial.upper])?;
+    assert!(
+        server.inspect().is_err(),
+        "a missing upper has no trusted exit status"
+    );
+    tmux(&socket, &["set", "-s", "@hud", "unrelated"])?;
+    assert!(server.cleanup().is_err());
+    tmux(&socket, &["set", "-s", "@hud", "lostUpper"])?;
+    let cleanup = server.cleanup();
+    let survivors = tmux(
+        &socket,
+        &["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"],
+    )?;
+    eprintln!(
+        "removed upper PID={} starts={starts:?} panel={panel} survivors={survivors:?}",
+        initial.upper_pid
+    );
+    assert_eq!(survivors, format!("{extra} 0"));
+    cleanup?;
+    assert!(
+        tmux(&socket, &["list-keys", "-T", "root", "F8"])
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(server.inspect().is_err());
+    Ok(())
 }

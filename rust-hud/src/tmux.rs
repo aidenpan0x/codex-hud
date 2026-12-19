@@ -33,6 +33,14 @@ pub struct Targets {
 /// A notification is only a hint. Always return the authoritative snapshot.
 pub type Event = Targets;
 
+// Panel ownership is independent of whether the original upper still exists.
+struct Verified {
+    upper: Option<Targets>,
+    panel: Option<String>,
+    panel_height: u16,
+    extra: bool,
+}
+
 pub struct Tmux {
     socket: PathBuf,
     identity: (u64, u64),
@@ -234,12 +242,16 @@ impl Tmux {
         Ok(client(&self.socket, false))
     }
 
-    pub fn inspect(&self) -> Result<Targets> {
-        let rows=run(self.command()?.args(["list-panes","-a","-F",concat!(
+    fn verify(&self) -> Result<Verified> {
+        const FIELDS: &str = concat!(
             "#{@hud}|#{session_id}|#{window_id}|#{pane_id}|#{pane_pid}|#{session_attached}|",
             "#{window_width}|#{window_height}|#{pane_height}|#{window_active}|#{window_zoomed_flag}|",
             "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}"
-        )]))?;
+        );
+        let rows = run(self.command()?.args(["list-panes", "-a", "-F", FIELDS]))?;
+        if rows.is_empty() {
+            return Err(invalid());
+        }
         let mut upper_state = None;
         let mut panel = None;
         let mut panel_height = 0;
@@ -264,12 +276,12 @@ impl Tmux {
             else {
                 return Err(invalid());
             };
+            if marker != self.marker {
+                return Err(invalid());
+            }
             if session != self.session || window != self.window {
                 extra = true;
                 continue;
-            }
-            if marker != self.marker {
-                return Err(invalid());
             }
             if pane == self.upper {
                 let dead = match dead {
@@ -313,7 +325,22 @@ impl Tmux {
                 extra = true;
             }
         }
-        let mut targets = upper_state.ok_or_else(invalid)?;
+        Ok(Verified {
+            upper: upper_state,
+            panel,
+            panel_height,
+            extra,
+        })
+    }
+
+    pub fn inspect(&self) -> Result<Targets> {
+        let Verified {
+            upper,
+            panel,
+            panel_height,
+            extra,
+        } = self.verify()?;
+        let mut targets = upper.ok_or_else(invalid)?;
         targets.panel = panel;
         targets.panel_height = panel_height;
         targets.extra = extra;
@@ -364,21 +391,23 @@ impl Tmux {
 
     /// Exact adapter operations only. No arbitrary command, target or suffix.
     pub fn apply(&self, args: &[OsString]) -> Result<()> {
-        let current = self.inspect()?;
+        let current = self.verify()?;
         let words = args
             .iter()
             .map(|a| a.to_str().ok_or_else(invalid))
             .collect::<Result<Vec<_>>>()?;
-        let can_layout = !current.extra && !current.dead;
+        let layout = current.upper.as_ref().filter(|t| !current.extra && !t.dead);
         match words.as_slice() {
             ["unbind-key", "-n", "F8"] => {}
             ["kill-pane", "-t", p] if current.panel.as_deref() == Some(*p) => {}
             ["bind-key", "-n", "F8", "send-keys", "-t", p, "F8"]
-                if can_layout && current.panel.as_deref() == Some(*p) => {}
+                if layout.is_some() && current.panel.as_deref() == Some(*p) => {}
             ["resize-pane", "-t", p, "-y", h]
-                if can_layout
-                    && current.panel.as_deref() == Some(*p)
-                    && (1..=current.height.saturating_sub(13)).contains(&number(h)?) => {}
+                if current.panel.as_deref() == Some(*p)
+                    && layout.is_some_and(|t| {
+                        h.parse::<u16>()
+                            .is_ok_and(|n| (1..=t.height.saturating_sub(13)).contains(&n))
+                    }) => {}
             _ => return Err(invalid()),
         }
         run(self.command()?.args(args))?;
@@ -387,8 +416,12 @@ impl Tmux {
 
     pub fn cleanup(&self) -> Result<()> {
         self.apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
-        if let Some(panel) = self.inspect()?.panel {
+        let verified = self.verify()?;
+        if let Some(panel) = verified.panel {
             self.apply(&["kill-pane", "-t", &panel].map(Into::into))?;
+        }
+        if verified.upper.is_none() {
+            return Ok(());
         }
         let current = self.inspect()?;
         // Never kill a live gated command or an entire server. If the last known
