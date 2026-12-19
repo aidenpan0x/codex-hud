@@ -13,7 +13,7 @@ use std::{
 
 const CLI: &str = r#"#!/bin/zsh -f
 case "$*" in
-  *server.mjs*--panel*) role=node ;;
+  "") role=direct ;;
   *codex-hud-rs*provider*) role=rust ;;
   *) exit 2 ;;
 esac
@@ -58,10 +58,6 @@ impl Install {
         command.env("CODEX_HOME", h.join(".codex"));
         command.env("CODEX_HUD_CONFIG", h.join("local.json"));
         command.env("CODEX_HUD_RUNTIME_DIR", h.join("run"));
-        command.env(
-            "NODE_INIT",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../codex/hud.zsh"),
-        );
         let child = pty.slave.spawn_command(command)?;
         let mut reader = pty.master.try_clone_reader()?;
         thread::spawn(move || {
@@ -126,7 +122,7 @@ impl Terminal {
 }
 
 #[test]
-#[ignore = "macOS interactive zsh, private tmux and Node"]
+#[ignore = "macOS interactive zsh, private tmux"]
 fn rollback_preserves_live_session() -> Result<()> {
     let install = Install(tempfile::tempdir_in("/private/tmp")?);
     let h = install.0.path();
@@ -144,9 +140,9 @@ fn rollback_preserves_live_session() -> Result<()> {
     fs::copy(repo.join("integration/hud.zsh"), h.join("trial/hud.zsh"))?;
     symlink(&binary, h.join(".local/bin/codex-hud-rs"))?;
     let link = h.join(".local/bin/codex-hud");
-    symlink(repo.join("../codex/codex-hud.mjs"), &link)?;
+    symlink(h.join(".local/bin/codex"), &link)?;
     let wrapper = h.join("hud.zsh");
-    fs::write(&wrapper, "source \"$NODE_INIT\"\n")?;
+    fs::write(&wrapper, "# HUD disabled\n")?;
     fs::write(h.join(".zshrc"), "source \"$HOME/hud.zsh\"\n")?;
     fs::write(h.join(".codex/config.toml"), "# personal\n")?;
     fs::write(
@@ -159,9 +155,9 @@ fn rollback_preserves_live_session() -> Result<()> {
             .map(|s| fs::read(h.join(s)).unwrap())
     };
     let before = configs();
-    let mut node = install.shell("codex")?;
-    wait(|| h.join("node.calls").exists(), "original Node wrapper");
-    let node_pid = node.probe(h, "node", "before")?;
+    let mut direct = install.shell("codex")?;
+    wait(|| h.join("direct.calls").exists(), "original CLI");
+    let direct_pid = direct.probe(h, "direct", "before")?;
 
     symlink(fs::read_link(&link)?, h.join("backup/link"))?;
     fs::copy(&wrapper, h.join("backup/wrapper"))?;
@@ -187,22 +183,22 @@ fn rollback_preserves_live_session() -> Result<()> {
     fs::copy(h.join("backup/wrapper"), &wrapper)?;
     assert_eq!(fs::read_link(&link)?, original);
     assert_eq!(configs(), before);
-    assert_eq!(node.probe(h, "node", "done")?, node_pid);
-    assert_eq!(node.finish()?, 0);
+    assert_eq!(direct.probe(h, "direct", "done")?, direct_pid);
+    assert_eq!(direct.finish()?, 42);
     let mut restored = install.shell("codex")?;
     wait(
         || {
-            fs::read_to_string(h.join("node.calls"))
+            fs::read_to_string(h.join("direct.calls"))
                 .unwrap()
                 .lines()
                 .count()
                 == 2
         },
-        "restored Node wrapper",
+        "restored CLI",
     );
-    assert_ne!(restored.probe(h, "node", "restored")?, node_pid);
+    assert_ne!(restored.probe(h, "direct", "restored")?, direct_pid);
     restored.input.write_all(b"done\n")?;
-    assert_eq!(restored.finish()?, 0);
+    assert_eq!(restored.finish()?, 42);
     let mut attached = install.shell(&format!("$HOME/trial/codex-hud-rs attach {id}"))?;
     wait(
         || install.sessions().unwrap() == format!("{id} 使用中\n"),

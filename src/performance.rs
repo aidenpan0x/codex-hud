@@ -42,15 +42,15 @@ pub struct Resources {
 }
 
 impl Resources {
-    fn within_cpu_limit(&self, rust: &Self) -> bool {
+    fn within_cpu_limit(&self, candidate: &Self) -> bool {
         // Cross-multiply the measured ratios. An extra 0.5 percentage
         // points is 1/200 of a core. Floor only after multiplication,
         // since both sides of the comparison are integer counts.
-        let node_wall = u128::from(self.wall_ns);
-        let rust_wall = u128::from(rust.wall_ns);
-        let baseline = u128::from(self.cpu_ns) * rust_wall;
-        let allowance = node_wall * rust_wall / 200;
-        u128::from(rust.cpu_ns) * node_wall <= baseline.saturating_add(allowance)
+        let baseline_wall = u128::from(self.wall_ns);
+        let candidate_wall = u128::from(candidate.wall_ns);
+        let baseline = u128::from(self.cpu_ns) * candidate_wall;
+        let allowance = baseline_wall * candidate_wall / 200;
+        u128::from(candidate.cpu_ns) * baseline_wall <= baseline.saturating_add(allowance)
     }
 }
 
@@ -63,18 +63,18 @@ pub struct Verdict {
 }
 
 impl Summary {
-    pub fn compare(&self, rust: &Self) -> Verdict {
+    pub fn compare(&self, candidate: &Self) -> Verdict {
         Verdict {
-            cold: rust.cold_p95_ns <= self.cold_p95_ns,
-            rss: rust.hud.rss_median_bytes * 5. <= self.hud.rss_median_bytes * 4.,
-            cpu: self.hud.within_cpu_limit(&rust.hud),
-            latency: rust.key_p95_ns <= self.key_p95_ns.saturating_add(5_000_000),
+            cold: candidate.cold_p95_ns <= self.cold_p95_ns,
+            rss: candidate.hud.rss_median_bytes * 5. <= self.hud.rss_median_bytes * 4.,
+            cpu: self.hud.within_cpu_limit(&candidate.hud),
+            latency: candidate.key_p95_ns <= self.key_p95_ns.saturating_add(5_000_000),
         }
     }
 }
 
-pub fn evaluate(node: &Samples, rust: &Samples) -> Result<bool> {
-    let check = summarize(node)?.compare(&summarize(rust)?);
+pub fn evaluate(baseline: &Samples, candidate: &Samples) -> Result<bool> {
+    let check = summarize(baseline)?.compare(&summarize(candidate)?);
     Ok(check.cold && check.rss && check.cpu && check.latency)
 }
 

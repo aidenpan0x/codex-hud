@@ -128,22 +128,25 @@ impl Settings {
     fn parse(root: &Value) -> Self {
         let d = &root["display"];
         let g = &root["gitStatus"];
-        let mut colors: BTreeMap<String, String> = serde_json::from_value(
-            serde_json::from_str::<Value>(include_str!("../../codex/config.json"))
-                .expect("bundled palette")["colors"]
-                .take(),
-        )
-        .expect("bundled colors");
-        // The bundled palette only overrides part of the legacy defaults.
-        for (key, value) in [
-            ("git", "magenta"),
-            ("usageCaution", "yellow"),
-            ("custom", "208"),
-            ("barFilled", "█"),
-            ("barEmpty", "░"),
-        ] {
-            colors.entry(key.into()).or_insert_with(|| value.into());
-        }
+        let mut colors = BTreeMap::<String, String>::from(
+            [
+                ("model", "#F5D58B"),
+                ("project", "#99D9A0"),
+                ("gitBranch", "#B6B1FF"),
+                ("context", "#67D4E5"),
+                ("usage", "#83D6A7"),
+                ("warning", "#F8BC66"),
+                ("usageWarning", "#F8BC66"),
+                ("critical", "#FF8396"),
+                ("label", "#94ADBA"),
+                ("git", "magenta"),
+                ("usageCaution", "yellow"),
+                ("custom", "208"),
+                ("barFilled", "█"),
+                ("barEmpty", "░"),
+            ]
+            .map(|(key, value)| (key.into(), value.into())),
+        );
         if let Some(overrides) = root["colors"].as_object() {
             for (k, v) in overrides {
                 if matches!(k.as_str(), "barFilled" | "barEmpty") {

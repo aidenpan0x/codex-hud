@@ -25,9 +25,9 @@ fn samples(rss: u64, cpu_ns: u64, key_ms: u64) -> Samples {
 
 #[test]
 fn refuse_incomplete_or_regressed_samples() {
-    let node = samples(1000, 10_000_000, 4);
+    let baseline = samples(1000, 10_000_000, 4);
     let at_limits = samples(800, 15_000_000, 9);
-    assert!(evaluate(&node, &at_limits).unwrap());
+    assert!(evaluate(&baseline, &at_limits).unwrap());
     for regress in [
         |run: &mut Run| run.cold_ns += 1,
         |run: &mut Run| run.idle.iter_mut().for_each(|s| s.hud.rss_bytes += 1),
@@ -36,9 +36,9 @@ fn refuse_incomplete_or_regressed_samples() {
     ] {
         let mut slower = at_limits.clone();
         slower.iter_mut().for_each(regress);
-        assert!(!evaluate(&node, &slower).unwrap());
+        assert!(!evaluate(&baseline, &slower).unwrap());
     }
-    assert!(evaluate(&node, &at_limits[..29].to_vec()).is_err());
+    assert!(evaluate(&baseline, &at_limits[..29].to_vec()).is_err());
     for damage in [
         |r: &mut Run| r.cold_ns = 0,
         |r: &mut Run| r.idle[44].hud.rss_bytes = 0,
@@ -50,18 +50,18 @@ fn refuse_incomplete_or_regressed_samples() {
     ] {
         let mut missing = at_limits.clone();
         damage(&mut missing[9]);
-        assert!(evaluate(&node, &missing).is_err());
-        assert!(evaluate(&missing, &node).is_err());
+        assert!(evaluate(&baseline, &missing).is_err());
+        assert!(evaluate(&missing, &baseline).is_err());
     }
 }
 
 #[test]
 fn fractional_cpu_boundary_is_exact_to_one_nanosecond() {
-    let node = samples(1000, 1_800_000, 4);
-    let mut rust = samples(800, 6_800_000, 4);
-    assert!(evaluate(&node, &rust).unwrap());
-    rust[0].idle[60].hud.cpu_ns += 1;
-    assert!(!evaluate(&node, &rust).unwrap());
+    let baseline = samples(1000, 1_800_000, 4);
+    let mut candidate = samples(800, 6_800_000, 4);
+    assert!(evaluate(&baseline, &candidate).unwrap());
+    candidate[0].idle[60].hud.cpu_ns += 1;
+    assert!(!evaluate(&baseline, &candidate).unwrap());
 }
 
 #[test]
@@ -90,14 +90,13 @@ fn pooled_nearest_rank_and_median_exclude_initial_snapshot_and_tmux() {
 }
 
 #[test]
-#[ignore = "real Node and Rust entry points in disposable macOS PTYs"]
+#[ignore = "Rust HUD builds in disposable macOS PTYs"]
 fn smoke_replays_both_without_acceptance() {
     use std::process::Command;
-    let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../codex/codex-hud.mjs");
+    let binary = env!("CARGO_BIN_EXE_codex-hud-rs");
     let out = Command::new(env!("CARGO"))
         .args(["run", "--locked", "--example", "compare", "--"])
-        .arg(node)
-        .args([env!("CARGO_BIN_EXE_codex-hud-rs"), "--smoke"])
+        .args([binary, binary, "--smoke"])
         .output()
         .unwrap();
     assert!(
@@ -111,7 +110,7 @@ fn smoke_replays_both_without_acceptance() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(records.len(), 3);
-    for (r, kind) in records.iter().zip(["node", "rust"]) {
+    for (r, kind) in records.iter().zip(["baseline", "candidate"]) {
         assert_eq!(r["kind"], kind);
         assert_eq!(r["smoke"], true);
         assert!(r["sample"]["cold_ns"].as_u64().unwrap() > 0);

@@ -1,4 +1,4 @@
-//! macOS only. Run with absolute baseline and candidate paths, optionally
+//! macOS only. Run with absolute paths to two Rust HUD builds, optionally
 //! followed by --smoke. Preserve stdout as NDJSON. Only the final accepted
 //! field of a full, successful run is a verdict.
 use anyhow::{Context, Result, ensure};
@@ -225,7 +225,7 @@ struct Trial {
 }
 
 impl Trial {
-    fn start(entry: &Path, node: bool, config: &Path) -> Result<(Self, Instant)> {
+    fn start(entry: &Path) -> Result<(Self, Instant)> {
         let home = tempfile::tempdir_in("/private/tmp")?;
         let h = home.path();
         fs::create_dir(h.join(".codex"))?;
@@ -236,20 +236,13 @@ impl Trial {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let mut cmd = if node {
-            CommandBuilder::new("node")
-        } else {
-            CommandBuilder::new(entry)
-        };
-        if node {
-            cmd.arg(entry);
-        }
+        let mut cmd = CommandBuilder::new(entry);
         cmd.env_clear();
         cmd.cwd(h);
         cmd.env("HOME", h);
         cmd.env("TMPDIR", h);
         cmd.env("CODEX_HOME", h.join(".codex"));
-        cmd.env("CODEX_HUD_CONFIG", config);
+        cmd.env("CODEX_HUD_CONFIG", h.join("local.json"));
         cmd.env("CODEX_HUD_RUNTIME_DIR", h.join("run"));
         cmd.env("TERM", "xterm-256color");
         cmd.env("LANG", "en_US.UTF-8");
@@ -383,8 +376,8 @@ impl Session {
     }
 }
 
-fn measure(entry: &Path, node: bool, config: &Path, smoke: bool) -> Result<(Run, usize, usize)> {
-    let (mut trial, start) = Trial::start(entry, node, config)?;
+fn measure(entry: &Path, smoke: bool) -> Result<(Run, usize, usize)> {
+    let (mut trial, start) = Trial::start(entry)?;
     trial.wait_visible("fixture-v1")?;
     let cold_ns = start.elapsed().as_nanos() as u64;
     let launcher = trial.child.process_id().context("launcher PID")? as i32;
@@ -401,7 +394,7 @@ fn measure(entry: &Path, node: bool, config: &Path, smoke: bool) -> Result<(Run,
     let [cli, first, second]: [i32; 3] = ids
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid fixture PIDs"))?;
-    let expected = if node { 4 } else { 5 };
+    let expected = 5;
     let session = Session {
         launcher,
         server,
@@ -505,41 +498,36 @@ fn main() -> Result<()> {
     let smoke = args.len() == 3 && args[2] == Path::new("--smoke");
     ensure!(
         smoke || args.len() == 2,
-        "expected NODE_ENTRY RUST_ENTRY [--smoke]"
+        "expected BASELINE CANDIDATE [--smoke]"
     );
     ensure!(args[..2].iter().all(|f| f.is_absolute() && f.is_file()));
-    let config = args[0].with_file_name("config.json");
-    ensure!(
-        config.is_file() && !args[0].with_file_name("local.json").try_exists()?,
-        "need clean Node baseline without local settings"
-    );
     let version = |program: &str, flag: &str| -> Result<String> {
         let out = Command::new(program).arg(flag).output()?;
         ensure!(out.status.success());
         Ok(String::from_utf8(out.stdout)?.trim().to_string())
     };
-    let versions = json!({"node":version("node","--version")?,"tmux":version("tmux","-V")?,"arch":env::consts::ARCH,"os":version("sw_vers","-productVersion")?,"candidate":env!("CARGO_PKG_VERSION"),"replay":1});
+    let versions = json!({"tmux":version("tmux","-V")?,"arch":env::consts::ARCH,"os":version("sw_vers","-productVersion")?,"replay":2});
     let mut samples = [Samples::new(), Samples::new()];
     let rounds = if smoke { 1 } else { 30 };
     for index in 1..=rounds {
-        for (i, kind) in ["node", "rust"].iter().enumerate() {
-            let (sample, hud, tmux) = measure(&args[i], i == 0, &config, smoke)
-                .with_context(|| format!("{kind} run {index}"))?;
+        for (i, kind) in ["baseline", "candidate"].iter().enumerate() {
+            let (sample, hud, tmux) =
+                measure(&args[i], smoke).with_context(|| format!("{kind} run {index}"))?;
             emit(
                 json!({"versions":versions,"smoke":smoke,"kind":kind,"index":index,"hud_processes":hud,"tmux_processes_end":tmux,"sample":sample}),
             )?;
             samples[i].push(sample);
         }
     }
-    let [node, rust] = samples;
+    let [baseline, candidate] = samples;
     if smoke {
         return emit(json!({"smoke":true,"accepted":null}));
     }
-    let accepted = evaluate(&node, &rust)?;
-    let (node, rust) = (summarize(&node)?, summarize(&rust)?);
+    let accepted = evaluate(&baseline, &candidate)?;
+    let (baseline, candidate) = (summarize(&baseline)?, summarize(&candidate)?);
     emit(
         json!({"smoke":false,"runs_each":rounds,"idle_samples_each":rounds*60,"keys_each":rounds*100,
-        "node":node,"rust":rust,"checks":node.compare(&rust),"accepted":accepted}),
+        "baseline":baseline,"candidate":candidate,"checks":baseline.compare(&candidate),"accepted":accepted}),
     )
 }
 

@@ -126,6 +126,8 @@ fn settings_are_read_only_and_jobs_obey_switches() {
     assert_eq!(settings.display.time_format, "both");
     assert!(!settings.display.show_mcp);
     assert_eq!(settings.colors["context"], "#68D4EB");
+    assert_eq!(settings.colors["model"], "#F5D58B");
+    assert_eq!(Settings::default().colors["context"], "#67D4E5");
     fs::write(&path, r#"{"panel":{"height":-1}}"#).unwrap();
     assert_eq!(Settings::load(&path).unwrap().panel_height, None);
     let mut c = Collector::new(settings, home.path().into());

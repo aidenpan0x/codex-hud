@@ -1,9 +1,5 @@
-node_modules/
-codex/local.json
-codex/.smoke-*/
+/target/
+/local.json
 *.log
-*.tsbuildinfo
 .env*
 .DS_Store
-
-codex/hud-window
