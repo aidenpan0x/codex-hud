@@ -1,5 +1,6 @@
 /target/
 /local.json
+/docs/superpowers/
 *.log
 .env*
 .DS_Store
