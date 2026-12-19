@@ -1,0 +1,373 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use codex_hud_rs::{
+    codex::Status,
+    metrics::{Collector, Settings, sanitize},
+    wire::{Decoder, Frame},
+};
+use rusqlite::Connection;
+use serde_json::json;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
+use tempfile::tempdir;
+
+#[test]
+fn panel_frame_accepts_only_named_safe_metrics() {
+    let mut data = json!({"v":1,"type":"snapshot","connection":"c1","generation":1,"seq":1,
+        "thread":"demo","collected_at":"2026-12-19T05:00:00Z",
+        "metrics":{"session":{"model":"codex","account_label":"demo","input_tokens":5},
+          "history":{"turns":2},"git":{"branch":"main"},"usage_week_reset_at":10}});
+    let parse = |v: &serde_json::Value| Decoder::default().push(format!("{v}\n").as_bytes());
+    assert!(parse(&data).is_ok());
+    for bad in [
+        json!({"model":"bad\u{1b}[31m"}),
+        json!({"model":"bad\u{202e}text"}),
+        json!({"email":"SECRET_CANARY"}),
+        json!(["demo"]),
+    ] {
+        data["metrics"]["session"] = bad;
+        assert!(parse(&data).is_err());
+    }
+}
+
+fn state(id: &str, dir: &Path) -> Status {
+    serde_json::from_value(json!({
+        "thread":{"id":id,"workspace":{"cwd":dir},"name":"test",
+          "model":{"display_name":"\u{1b}[31mDemo\u{1b}[0m", "reasoning_level":"hi\ngh"},
+          "usage":{"context":{"used_tokens":2,"context_window_size":8},
+            "total":{"total_input_tokens":0,"output_tokens":9,"cache_read_input_tokens":0},
+            "cost":{"total_cost_usd":0.25,"total_credits":0}},
+          "body":"SECRET_CANARY","arguments":"SECRET_CANARY","output":"SECRET_CANARY"},
+        "account":{"identity":"SECRET_CANARY","workspace":{"headline":"SECRET_CANARY"},
+          "rate_limits":[{"limit_id":"codex",
+             "secondary_limit":{"window_minutes":300,"used_percent":100,"resets_at":123},
+             "primary_limit":{"window_minutes":10080,"used_percent":19}}]}}))
+    .unwrap()
+}
+
+#[test]
+fn metrics_survive_partial_data() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let db = Connection::open(dir.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id,created_at); INSERT INTO threads VALUES ('A',10); BEGIN EXCLUSIVE;").unwrap();
+    let mut collector =
+        Collector::new(Settings::default(), dir.into()).with_git(dir.join("missing-git"));
+    let s = collector.update(state("A", dir), 0);
+    let m = &s.metrics;
+    assert_eq!(m.usage_5h_left_pct, Some(0));
+    assert_eq!(m.usage_week_left_pct, Some(81));
+    assert_eq!(m.cache_hit_pct, None);
+    assert_eq!(m.context_used_pct, Some(25));
+    assert_eq!(m.usage_5h_reset_at, Some(123));
+    let session = m.session.as_ref().unwrap();
+    assert_eq!(session.model.as_deref(), Some("Demo"));
+    assert_eq!(session.effort.as_deref(), Some("high"));
+    assert_eq!(session.cost_usd.as_ref().unwrap().as_f64(), Some(0.25));
+    assert_eq!(session.credits.as_ref().unwrap().as_u64(), Some(0));
+    let serialized = String::from_utf8(Frame::Snapshot(s).encode().unwrap()).unwrap();
+    assert!(!serialized.contains("SECRET_CANARY"));
+    let start = Instant::now();
+    let jobs = collector.take_jobs(0);
+    assert_eq!(jobs.len(), 2);
+    for j in jobs {
+        assert!(collector.accept(j.run()));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let m = collector.latest().unwrap().metrics;
+    assert!(m.git.is_none());
+    assert!(m.history.as_ref().is_none_or(|h| h.started_at.is_none()));
+    db.execute_batch("ROLLBACK").unwrap();
+    let first_a = collector.take_jobs(2500).pop().unwrap().run();
+    collector.update(state("B", dir), 2600);
+    let next = collector.update(state("A", dir), 2700);
+    assert_eq!(next.key.generation, 3);
+    assert!(!collector.accept(first_a));
+    let old = collector.take_jobs(2700).pop().unwrap();
+    let next = collector.update(state("A", &dir.join("other")), 2800);
+    assert_eq!(next.key.generation, 4);
+    assert!(!collector.accept(old.run()));
+}
+
+#[test]
+fn weekly_only_and_valid_cache_without_cost() {
+    let home = tempdir().unwrap();
+    let mut collector = Collector::new(Settings::default(), home.path().into());
+    let s=serde_json::from_value(json!({"thread":{"usage":{"context":{"used_percentage":0},
+        "total":{"total_input_tokens":100,"cache_read_input_tokens":90,"cache_write_input_tokens":4}}},
+        "account":{"rate_limits":[{"limit_id":"other"},{"limit_id":"codex","primary_limit":{"used_percent":0,"window_minutes":10080}}]}})).unwrap();
+    let m = collector.update(s, 1).metrics;
+    assert_eq!(m.usage_5h_left_pct, None);
+    assert_eq!(m.usage_week_left_pct, Some(100));
+    assert_eq!(m.cache_hit_pct, Some(90));
+    assert_eq!(m.context_used_pct, Some(0));
+    let session = m.session.unwrap();
+    assert_eq!(session.cache_write_tokens, Some(4));
+    assert_eq!(session.cost_usd, None);
+    assert!(collector.take_jobs(1).is_empty());
+}
+
+#[test]
+fn settings_are_read_only_and_jobs_obey_switches() {
+    let home = tempdir().unwrap();
+    let path = home.path().join("local.json");
+    let input = r##"{"pathLevels":2,"unknown":"keep","display":{"fullPanel":false,"showSessionName":false,
+      "usageValue":"percent","timeFormat":"both","showMcp":false},"colors":{"context":"#68D4EB"},
+      "gitStatus":{"enabled":false},"panel":{"height":15}}"##;
+    fs::write(&path, input).unwrap();
+    let settings = Settings::load(&path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    assert_eq!(settings.panel_height, Some(15));
+    assert_eq!(settings.path_levels, Some(2));
+    assert_eq!(settings.display.usage_value, "percent");
+    assert_eq!(settings.display.time_format, "both");
+    assert!(!settings.display.show_mcp);
+    assert_eq!(settings.colors["context"], "#68D4EB");
+    fs::write(&path, r#"{"panel":{"height":-1}}"#).unwrap();
+    assert_eq!(Settings::load(&path).unwrap().panel_height, None);
+    let mut c = Collector::new(settings, home.path().into());
+    let s = c.update(state("A", Path::new("/secret/foo/project")), 0);
+    assert!(c.take_jobs(0).is_empty());
+    let session = s.metrics.session.unwrap();
+    assert_eq!(session.project.as_deref(), Some("foo/project"));
+    assert!(session.name.is_none());
+}
+
+#[test]
+fn labels_are_opt_in_and_refreshed_before_resending() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let login = |email: &str| {
+        let claim =
+            URL_SAFE_NO_PAD.encode(json!({"email":email,"identity":"SECRET_CANARY"}).to_string());
+        let auth = json!({"auth_mode":"chatgpt","tokens":{"id_token":format!("fake.{claim}.test"),"access_token":"SECRET_CANARY"}});
+        fs::write(dir.join("auth.json"), auth.to_string()).unwrap();
+    };
+    login("developer@SECRET_CANARY");
+    let mut settings = Settings::default();
+    let mut c = Collector::new(settings.clone(), dir.into());
+    assert!(
+        c.update(state("A", dir), 0)
+            .metrics
+            .session
+            .unwrap()
+            .account_label
+            .is_none()
+    );
+    settings.display.show_auth = true;
+    settings.display.show_auth_user = true;
+    let mut c = Collector::new(settings.clone(), dir.into());
+    assert_eq!(
+        c.update(state("A", dir), 0)
+            .metrics
+            .session
+            .unwrap()
+            .account_label
+            .as_deref(),
+        Some("develop…")
+    );
+    login("bob@example.org");
+    assert_eq!(
+        c.latest()
+            .unwrap()
+            .metrics
+            .session
+            .unwrap()
+            .account_label
+            .as_deref(),
+        Some("bob")
+    );
+    login("a\u{202e}@example.org");
+    assert!(
+        c.latest()
+            .unwrap()
+            .metrics
+            .session
+            .unwrap()
+            .account_label
+            .is_none()
+    );
+    settings.display.auth_user_full_email = true;
+    settings.display.auth_user_length = 0;
+    login("alice@example.org");
+    let mut c = Collector::new(settings, dir.into());
+    let mut input = state("A", dir);
+    input.account = None;
+    let s = c.update(input, 5);
+    assert_eq!(
+        s.metrics.session.as_ref().unwrap().account_label.as_deref(),
+        Some("alice@example.org")
+    );
+    assert!(
+        !String::from_utf8(Frame::Snapshot(s).encode().unwrap())
+            .unwrap()
+            .contains("SECRET_CANARY")
+    );
+    fs::write(dir.join("auth.json"), "{}").unwrap();
+    assert!(
+        c.latest()
+            .unwrap()
+            .metrics
+            .session
+            .unwrap()
+            .account_label
+            .is_none()
+    );
+}
+
+#[test]
+fn strips_terminal_strings_and_direction_overrides() {
+    assert_eq!(
+        sanitize(
+            "x\u{1b}]8;;SECRET_CANARY\u{1b}\\link\u{1b}]8;;\u{7}\n\u{202e}\u{9b}2J\u{1b}Pbad\u{1b}\\🎉"
+        ),
+        "xlink🎉"
+    );
+}
+
+#[test]
+fn history_limits_rows_to_thread_and_preserves_unrelated_fields() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let run = |name: &str, query: &str| {
+        Connection::open(dir.join(name))
+            .unwrap()
+            .execute_batch(query)
+            .unwrap()
+    };
+    run(
+        "state_5.sqlite",
+        "CREATE TABLE threads(id,created_at);INSERT INTO threads VALUES('A',10);",
+    );
+    run("thread_history_1.sqlite","CREATE TABLE thread_turns(thread_id,duration_ms,status,started_at,completed_at);
+      INSERT INTO thread_turns VALUES ('A',3000,'completed',10,13),('A',null,'inProgress',14,null),('B',1000,'completed',1,2);
+      CREATE TABLE thread_items(thread_id,item_type,body);INSERT INTO thread_items VALUES('A','commandExecution','SECRET_CANARY'),('B','commandExecution','x'),('A','SECRET_CANARY','x');");
+    run(
+        "goals_1.sqlite",
+        "CREATE TABLE thread_goals(thread_id,status,tokens_used,token_budget);INSERT INTO thread_goals VALUES ('A','active',2,7);",
+    );
+    let mut c = Collector::new(Settings::default(), dir.into());
+    c.update(state("A", dir), 0);
+    for job in c.take_jobs(0) {
+        assert!(c.accept(job.run()));
+    }
+    let s = c.latest().unwrap();
+    let h = s.metrics.history.as_ref().unwrap();
+    assert_eq!(h.started_at, Some(10));
+    assert_eq!(h.agents, None);
+    assert_eq!(h.turns, Some(2));
+    assert_eq!(h.shell, Some(1));
+    assert_eq!(h.edits, Some(0));
+    assert_eq!(h.goal_status.as_deref(), Some("active"));
+    assert_eq!(h.goal_tokens, Some(2));
+    assert_eq!(s.metrics.output_per_second(17000), Some(1.5));
+    assert!(
+        !String::from_utf8(Frame::Snapshot(s).encode().unwrap())
+            .unwrap()
+            .contains("SECRET_CANARY")
+    );
+}
+
+#[test]
+fn git_cache_expires_at_three_seconds_and_stalled_git_is_killed() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let mut settings = Settings::default();
+    settings.display.full_panel = false;
+    let git = dir.join("git");
+    fs::write(
+        &git,
+        "#!/bin/sh\nprintf '# branch.head main\\0# branch.ab +3 -1\\0? SECRET_CANARY\\0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = Collector::new(settings, dir.into()).with_git(git.clone());
+    c.update(state("A", dir), 0);
+    let mut jobs = c.take_jobs(0);
+    assert_eq!(jobs.len(), 1);
+    assert!(c.take_jobs(4000).is_empty());
+    assert!(c.accept(jobs.pop().unwrap().run()));
+    let s = c.update(state("A", dir), 2999);
+    let g = s.metrics.git.as_ref().unwrap();
+    assert_eq!(g.branch.as_deref(), Some("main"));
+    assert_eq!(g.ahead, Some(3));
+    assert_eq!(g.untracked, Some(1));
+    assert!(
+        !String::from_utf8(Frame::Snapshot(s).encode().unwrap())
+            .unwrap()
+            .contains("SECRET_CANARY")
+    );
+    assert!(c.take_jobs(2999).is_empty());
+    assert!(c.update(state("A", dir), 3000).metrics.git.is_none());
+    fs::write(&git, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
+    let j = c.take_jobs(3000).pop().unwrap();
+    let start = Instant::now();
+    assert!(c.accept(j.run()));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(c.latest().unwrap().metrics.git.is_none());
+    let j = c.take_jobs(6000).pop().unwrap();
+    c.cancel();
+    let start = Instant::now();
+    assert!(!c.accept(j.run()));
+    assert!(start.elapsed() < Duration::from_millis(300));
+}
+
+#[test]
+fn schema_changes_preserve_independent_fields() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    Connection::open(dir.join("goals_1.sqlite")).unwrap().execute_batch("CREATE TABLE thread_goals(thread_id,status);INSERT INTO thread_goals VALUES('A','paused')").unwrap();
+    Connection::open(dir.join("thread_history_1.sqlite"))
+        .unwrap()
+        .execute_batch("CREATE TABLE thread_turns(thread_id);INSERT INTO thread_turns VALUES('A')")
+        .unwrap();
+    let mut settings = Settings::default();
+    settings.git_status.enabled = false;
+    let mut collector = Collector::new(settings, dir.into());
+    collector.update(state("A", dir), 0);
+    for job in collector.take_jobs(0) {
+        assert!(collector.accept(job.run()));
+    }
+    let h = collector.latest().unwrap().metrics.history.unwrap();
+    assert_eq!(h.goal_status.as_deref(), Some("paused"));
+    assert_eq!(h.goal_tokens, None);
+    assert_eq!(h.turns, Some(1));
+    assert_eq!(h.elapsed_ms, None);
+}
+
+#[test]
+fn diagnostics_and_retained_exit_are_private() {
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let store = codex_hud_rs::store::Store::create(&dir.path().join("run")).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "metrics_survive_partial_data", "--nocapture"])
+        .env("HOME", dir.path())
+        .env("CODEX_HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("SECRET_CANARY"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET_CANARY"));
+    let owner = store.claim().unwrap();
+    owner
+        .save(&codex_hud_rs::store::Record {
+            id: store.id().into(),
+            tmux: store.tmux(),
+            session: "$1".into(),
+            window: "@1".into(),
+            upper: "%1".into(),
+            upper_pid: std::process::id(),
+            panel: None,
+            state: codex_hud_rs::store::State::Exited,
+        })
+        .unwrap();
+    owner.save_result(out.status.code().unwrap()).unwrap();
+    let exit = fs::read_to_string(store.dir().join("exit.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&exit).unwrap(),
+        json!({"code":0,"id":store.id()})
+    );
+}

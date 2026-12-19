@@ -33,6 +33,7 @@ pub struct Status {
 #[derive(Deserialize)]
 pub struct Thread {
     pub id: Option<String>,
+    pub name: Option<String>,
     pub workspace: Option<Workspace>,
     pub model: Option<Model>,
     pub usage: Option<Usage>,
@@ -50,6 +51,21 @@ pub struct Model {
 #[derive(Deserialize)]
 pub struct Usage {
     pub context: Option<Context>,
+    pub total: Option<Total>,
+    pub cost: Option<Cost>,
+}
+#[derive(Deserialize)]
+pub struct Total {
+    pub total_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub other_input_tokens: Option<u64>,
+}
+#[derive(Deserialize)]
+pub struct Cost {
+    pub total_cost_usd: Option<serde_json::Number>,
+    pub total_credits: Option<serde_json::Number>,
 }
 #[derive(Deserialize)]
 pub struct Context {
@@ -60,6 +76,11 @@ pub struct Context {
 #[derive(Deserialize)]
 pub struct Account {
     pub rate_limits: Option<Vec<Limits>>,
+    pub workspace: Option<AccountWorkspace>,
+}
+#[derive(Deserialize)]
+pub struct AccountWorkspace {
+    pub headline: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Limits {

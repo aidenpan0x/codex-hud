@@ -56,6 +56,159 @@ pub struct Metrics {
     pub usage_week_left_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_hit_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_week_reset_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_5h_reset_at: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named_group"
+    )]
+    pub session: Option<Box<Session>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named_group"
+    )]
+    pub git: Option<Box<Git>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "named_group"
+    )]
+    pub history: Option<Box<History>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Session {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<serde_json::Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits: Option<serde_json::Number>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Git {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untracked: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_since: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub searches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compactions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plans: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_budget: Option<u64>,
+}
+
+// Match the outer metrics object: nested metric groups must also be named.
+fn named_group<'de, D, T>(d: D) -> std::result::Result<Option<Box<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Object<T> {
+        #[serde(flatten)]
+        group: T,
+    }
+    Ok(Some(Box::new(Object::<T>::deserialize(d)?.group)))
+}
+
+impl Metrics {
+    fn safe_labels(&self) -> bool {
+        let safe = |text: &Option<String>| text.as_deref().is_none_or(safe_field);
+        self.session.as_ref().is_none_or(|s| {
+            [
+                &s.model,
+                &s.effort,
+                &s.project,
+                &s.name,
+                &s.account_label,
+                &s.headline,
+            ]
+            .into_iter()
+            .all(safe)
+                && [&s.cost_usd, &s.credits]
+                    .into_iter()
+                    .flatten()
+                    .all(|n| n.as_f64().is_some_and(|f| f >= 0.0))
+        }) && self.git.as_ref().is_none_or(|g| safe(&g.branch))
+            && self.history.as_ref().is_none_or(|h| safe(&h.goal_status))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +269,12 @@ pub fn authorize(role: Role, msg: &Control) -> Result<()> {
 }
 
 fn safe_field(value: &str) -> bool {
-    !value.trim().is_empty() && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && !value.chars().any(display_control)
+}
+
+pub(crate) fn display_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }
 
 impl Frame {
@@ -133,6 +291,7 @@ impl Frame {
                     m.cache_hit_pct,
                 ];
                 if !safe_field(&snapshot.thread)
+                    || !m.safe_labels()
                     || !safe_field(&snapshot.collected_at)
                     || percentages.into_iter().flatten().any(|p| p > 100)
                 {
