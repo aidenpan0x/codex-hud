@@ -30,6 +30,8 @@ pub enum Control {
     Release,
     Released,
     Attach,
+    Resume(u32),
+    Resumed,
     Reserved(u64),
     ClientGone,
     Detached,
@@ -269,11 +271,11 @@ const MAX_FRAME: usize = 64 * 1024;
 pub fn authorize(role: Role, msg: &Control) -> Result<()> {
     use Control::*;
     match (role, msg) {
-        (Role::Launcher, Release | Receipt | Attach | ClientGone)
+        (Role::Launcher, Release | Receipt | Attach | Resume(_) | ClientGone)
         | (
             Role::Supervisor,
-            Grant | Deny | Reserved(_) | Prepared | Released | Detached | Retained | Visibility(_)
-            | End(_),
+            Grant | Deny | Reserved(_) | Resumed | Prepared | Released | Detached | Retained
+            | Visibility(_) | End(_),
         )
         | (Role::Panel, Ready | Fault)
         | (Role::Provider, Register | Claim | Fault) => Ok(()),

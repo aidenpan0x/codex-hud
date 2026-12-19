@@ -1,6 +1,7 @@
 //! Foreground client and privacy-preserving session summaries.
 use crate::{
     launch::{Handoff, invalid, receive, send},
+    recovery::{Recovery, recover},
     store::{State, Store, runtime_root},
     tmux::Tmux,
     wire::{Channel, Control, Decoder, Role},
@@ -12,7 +13,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::UnixStream,
     process::Child,
     time::{Instant, sleep_until, timeout},
 };
@@ -75,12 +75,7 @@ pub async fn attach(id: &str) -> Result<i32> {
 
 pub async fn attach_with(root: &Path, id: &str) -> Result<i32> {
     let store = Store::open(root, id)?;
-    if store.load()?.state != State::Released || store.result()?.is_some() {
-        return Err(invalid());
-    }
-    Tmux::recorded_upper(&store)?;
-    let control = UnixStream::connect(store.control()).await?;
-    join(&store, control).await
+    drive(&store, None).await
 }
 
 // Only stop the client we created. A retained server may still have other panes.
@@ -99,9 +94,8 @@ async fn stop(client: &mut Child) {
     }
 }
 
-// T13 extends this branch to replace a lost manager without replaying launch.
-async fn lost(store: &Store, client: Option<&mut Child>) -> Result<i32> {
-    let saved = store.result().ok().flatten();
+async fn interrupted(store: &Store, client: Option<&mut Child>) -> Result<i32> {
+    let saved = store.result().or_else(|_| store.result()).ok().flatten();
     if let Some(client) = client {
         stop(client).await;
     }
@@ -115,95 +109,123 @@ async fn lost(store: &Store, client: Option<&mut Child>) -> Result<i32> {
 /// The initial launcher already has a reservation on its inherited socket.
 /// Both callers confirm it immediately before starting the tmux client.
 pub async fn join(store: &Store, control: impl Into<Handoff>) -> Result<i32> {
-    let Handoff {
-        socket: mut control,
-        pending,
-    } = control.into();
-    let mut release_pending = pending.is_some();
-    let mut decoder = pending.unwrap_or_else(|| Decoder::new(Channel::Control, Role::Supervisor));
-    let mut deadline = Some(Instant::now() + Duration::from_secs(3));
-    if send(&mut control, Control::Attach).await.is_err() {
-        return lost(store, None).await;
-    }
+    drive(store, Some(control.into())).await
+}
+
+async fn drive(store: &Store, mut initial: Option<Handoff>) -> Result<i32> {
+    let mut online = initial.is_some();
     let mut client: Option<Child> = None;
     let mut detached = None;
-    loop {
-        let message = tokio::select! {
-            result = receive(&mut control,&mut decoder) => match result {
-                Ok(msg) => msg,
-                Err(_) => return lost(store,client.as_mut()).await,
-            },
-            _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                let Some(child) = &mut client else {return lost(store,None).await};
-                // Another client can have been admitted after our grant expired.
-                // Check this child, never just the session's client count.
-                if child.id().is_some_and(|pid| matches!(Tmux::attached(store,pid), Ok(false))) {
-                    let _ = child.kill().await;
-                    return lost(store,None).await
-                }
-                deadline = None;
+    'connect: loop {
+        let (mut control, pending, mut queued) = if let Some(mut handoff) = initial.take() {
+            if send(&mut handoff.socket, Control::Attach).await.is_err() {
                 continue;
             }
-            status = async {client.as_mut().unwrap().wait().await}, if client.is_some() => {
-                client = None;
-                deadline = Some(Instant::now()+Duration::from_secs(3));
-                detached = Some(status?.success());
-                if send(&mut control,Control::ClientGone).await.is_err() {
-                    return lost(store,None).await
+            (handoff.socket, handoff.pending, None)
+        } else {
+            match recover(store, client.as_ref().and_then(Child::id)).await {
+                Ok(Recovery::ResultCode(code)) => {
+                    if let Some(child) = &mut client {
+                        stop(child).await;
+                    }
+                    return Ok(code);
                 }
-                continue
+                Ok(Recovery::Managed(socket, first)) => (socket, None, Some(first)),
+                Err(e) if !online => return Err(e),
+                _ => return interrupted(store, client.as_mut()).await,
             }
         };
-        match message {
-            Control::Released if release_pending && client.is_none() && detached.is_none() => {
-                release_pending = false;
-            }
-            Control::Reserved(ticket) if client.is_none() && detached.is_none() => {
-                let Ok(target) = Tmux::recorded_upper(store) else {
-                    // A fast exit may already be queued ahead of cleanup.
-                    detached = Some(false);
-                    let _ = send(&mut control, Control::ClientGone).await;
-                    continue;
-                };
-                if target.dead
-                    || target.clients != 0
-                    || deadline.is_some_and(|at| Instant::now() >= at)
-                {
-                    detached = Some(false);
-                    let _ = send(&mut control, Control::ClientGone).await;
-                    continue;
+        online = true;
+        let mut release_pending = pending.is_some();
+        let mut decoder =
+            pending.unwrap_or_else(|| Decoder::new(Channel::Control, Role::Supervisor));
+        let mut deadline = Some(Instant::now() + Duration::from_secs(3));
+        loop {
+            let message = if let Some(first) = queued.take() {
+                first
+            } else {
+                tokio::select! {
+                    result = receive(&mut control,&mut decoder) => match result {
+                        Ok(msg) => msg,
+                        Err(_) => continue 'connect,
+                    },
+                    _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                        let Some(child) = &mut client else {return interrupted(store,None).await};
+                        // Another client can have been admitted after our grant expired.
+                        // Check this child, never just the session's client count.
+                        if child.id().is_some_and(|pid| matches!(Tmux::attached(store,pid), Ok(false))) {
+                            let _ = child.kill().await;
+                            return interrupted(store,None).await
+                        }
+                        deadline = None;
+                        continue;
+                    }
+                    status = async {client.as_mut().unwrap().wait().await}, if client.is_some() => {
+                        client = None;
+                        deadline = Some(Instant::now()+Duration::from_secs(3));
+                        detached = Some(status?.success());
+                        if send(&mut control,Control::ClientGone).await.is_err() {
+                            continue 'connect
+                        }
+                        continue
+                    }
                 }
-                client = Some(Tmux::attach(store, &target, ticket)?);
-            }
-            Control::Deny => {
-                if let Some(child) = &mut client {
-                    let _ = child.kill().await;
+            };
+            match message {
+                Control::Resumed if client.is_some() => deadline = None,
+                Control::Reserved(_) if detached.is_some() => {
+                    return interrupted(store, None).await;
                 }
-                return Err(ErrorKind::WouldBlock.into());
-            }
-            Control::Detached if detached == Some(true) => {
-                eprintln!("Detached. Session {}", store.id());
-                return Ok(0);
-            }
-            Control::Detached => return Err(invalid()),
-            Control::Retained => eprintln!(
-                "Private tmux targets remain. Check {}",
-                store.tmux().display()
-            ),
-            Control::End(code) => {
-                let _ = send(&mut control, Control::Receipt).await;
-                if let Some(client) = &mut client {
-                    stop(client).await;
+                Control::Released if release_pending && client.is_none() && detached.is_none() => {
+                    release_pending = false;
                 }
-                if code == 125 {
-                    eprintln!(
-                        "Session {} ended with status 125 or was interrupted.",
-                        store.id()
-                    );
+                Control::Reserved(ticket) if client.is_none() && detached.is_none() => {
+                    let Ok(target) = Tmux::recorded_upper(store) else {
+                        // A fast exit may already be queued ahead of cleanup.
+                        detached = Some(false);
+                        let _ = send(&mut control, Control::ClientGone).await;
+                        continue;
+                    };
+                    if target.dead
+                        || target.clients != 0
+                        || deadline.is_some_and(|at| Instant::now() >= at)
+                    {
+                        detached = Some(false);
+                        let _ = send(&mut control, Control::ClientGone).await;
+                        continue;
+                    }
+                    client = Some(Tmux::attach(store, &target, ticket)?);
                 }
-                return Ok(code.into());
+                Control::Deny => {
+                    if let Some(child) = &mut client {
+                        let _ = child.kill().await;
+                    }
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                Control::Detached if detached == Some(true) => {
+                    eprintln!("Detached. Session {}", store.id());
+                    return Ok(0);
+                }
+                Control::Detached => return Err(invalid()),
+                Control::Retained => eprintln!(
+                    "Private tmux targets remain. Check {}",
+                    store.tmux().display()
+                ),
+                Control::End(code) => {
+                    let _ = send(&mut control, Control::Receipt).await;
+                    if let Some(client) = &mut client {
+                        stop(client).await;
+                    }
+                    if code == 125 {
+                        eprintln!(
+                            "Session {} ended with status 125 or was interrupted.",
+                            store.id()
+                        );
+                    }
+                    return Ok(code.into());
+                }
+                _ => return Err(invalid()),
             }
-            _ => return Err(invalid()),
         }
     }
 }

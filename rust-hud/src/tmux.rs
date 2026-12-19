@@ -243,9 +243,13 @@ impl Tmux {
     /// Only treat the recorded upper as known. In particular a persisted pane
     /// ID alone cannot confer permission to kill or resize another process.
     pub(crate) fn recorded_upper(store: &crate::store::Store) -> Result<Targets> {
+        Self::recorded(store)?.inspect()
+    }
+
+    pub(crate) fn recorded(store: &crate::store::Store) -> Result<Self> {
         store.check_sockets()?;
         let r = store.load()?;
-        Self {
+        Ok(Self {
             identity: identity(&r.tmux)?,
             socket: r.tmux,
             marker: r.id,
@@ -255,8 +259,7 @@ impl Tmux {
             upper_pid: r.upper_pid,
             panel: None,
             reservation: false,
-        }
-        .inspect()
+        })
     }
 
     /// The gate lives in the server that will execute attach-session. Closing
@@ -463,6 +466,23 @@ impl Tmux {
         targets.panel_height = panel_height;
         targets.extra = extra;
         Ok(targets)
+    }
+
+    pub(crate) fn rearm(&self) -> Result<()> {
+        self.inspect()?;
+        // Reinstall the private death hook before the successor's readback.
+        // Wake any orphaned wait-for process left behind by SIGKILL.
+        run(self.command()?.args([
+            "set-hook",
+            "-g",
+            "pane-died",
+            "wait-for -S hud",
+            ";",
+            "wait-for",
+            "-S",
+            "hud",
+        ]))?;
+        Ok(())
     }
 
     pub(crate) fn watch(&self) -> Result<tokio::process::Child> {

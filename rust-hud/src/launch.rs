@@ -176,14 +176,30 @@ async fn prepare(i: &Invocation, store: &Store, helper: &Path) -> Result<UnixStr
     if frame.len() > MAX as usize {
         return Err(invalid());
     }
+    let mut control = background(
+        Command::new(helper)
+            .arg("__supervise")
+            .arg(store.control())
+            .current_dir(&i.cwd),
+    )?;
+    control.write_all(&frame).await?;
+    if receive(
+        &mut control,
+        &mut Decoder::new(Channel::Control, Role::Supervisor),
+    )
+    .await?
+        != Control::Prepared
+    {
+        return Err(invalid());
+    }
+    Ok(control)
+}
+
+pub(crate) fn background(cmd: &mut Command) -> Result<UnixStream> {
     let (a, b) = Socket::pair()?;
     a.set_nonblocking(true)?;
-    let mut control = UnixStream::from_std(a)?;
-    let mut cmd = Command::new(helper);
-    cmd.arg("__supervise")
-        .arg(store.control())
-        .current_dir(&i.cwd)
-        .stdin(Stdio::from(OwnedFd::from(b)))
+    let control = UnixStream::from_std(a)?;
+    cmd.stdin(Stdio::from(OwnedFd::from(b)))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: setsid is async-signal-safe. No allocation before exec.
@@ -197,20 +213,9 @@ async fn prepare(i: &Invocation, store: &Store, helper: &Path) -> Result<UnixStr
         });
     }
     let mut child = cmd.spawn()?;
-    drop(cmd);
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    control.write_all(&frame).await?;
-    if receive(
-        &mut control,
-        &mut Decoder::new(Channel::Control, Role::Supervisor),
-    )
-    .await?
-        != Control::Prepared
-    {
-        return Err(invalid());
-    }
     Ok(control)
 }
 

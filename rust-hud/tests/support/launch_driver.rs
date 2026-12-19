@@ -97,13 +97,25 @@ async fn main() -> std::io::Result<()> {
             stream.read_until(b'\n', &mut request)?;
             std::fs::write("request", request)
         }
-        "__supervise" => serve(&socket, Settings::default()).await,
+        "__supervise" => {
+            std::fs::write("supervisor-pid", std::process::id().to_string())?;
+            serve(&socket, Settings::default()).await
+        }
         "__wait" => {
             if Path::new("late-upper").exists() {
                 std::fs::write("waiting-pid", std::process::id().to_string())?;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
             wait_and_exec(&socket)
+        }
+        "__recover" => {
+            // Record completed takeovers, excluding unsuccessful lock contenders.
+            codex_hud_rs::supervisor::replace(&socket).await?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open("replacements")?
+                .write_all(b"1")
         }
         "__panel" => {
             let s = UnixStream::connect(&socket).await?;

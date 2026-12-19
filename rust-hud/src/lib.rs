@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod ownership;
 pub mod panel;
 pub mod provider;
+pub mod recovery;
 pub mod session;
 pub mod store;
 pub mod supervisor;

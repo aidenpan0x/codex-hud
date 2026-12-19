@@ -41,7 +41,7 @@ impl Peer {
     }
 }
 
-pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
+fn store_for(socket: &Path) -> Result<Store> {
     let dir = socket.parent().ok_or_else(invalid)?;
     let store = Store::open(
         dir.parent().ok_or_else(invalid)?,
@@ -52,9 +52,45 @@ pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
     if store.control() != socket {
         return Err(invalid());
     }
+    Ok(store)
+}
+
+pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
+    let store = store_for(socket)?;
     let owner = store.claim()?;
     let listener = UnixListener::bind(socket)?;
     run(owner, listener, settings).await
+}
+
+/// Detached successor. Only the winner can replace the stale listener.
+pub async fn replace(socket: &Path) -> Result<()> {
+    let store = store_for(socket)?;
+    let launcher = Peer::new(inherited()?, Role::Launcher);
+    let owner = store.claim()?;
+    if store.result()?.is_some() || store.load()?.state != State::Released {
+        return Err(invalid());
+    }
+    let tmux = Tmux::recorded(&store)?;
+    tmux.rearm()?;
+    if socket.try_exists()? {
+        fs::remove_file(socket)?;
+    }
+    let listener = UnixListener::bind(socket)?;
+    let mut layout = Layout::new(&Settings::default(), 0);
+    layout.apply(LayoutEvent::Disable, 0);
+    let mut session = Session {
+        owner,
+        tmux,
+        layout,
+        panel: None,
+        launcher: None,
+        expires: None,
+        candidates: BTreeMap::new(),
+        grant: SenderGrant::default(),
+        next: 0,
+        registration: None,
+    };
+    session.manage(listener, Some(launcher)).await
 }
 
 pub async fn supervise(owner: Owner, control: UnixListener) -> Result<()> {
@@ -124,7 +160,7 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         let reservation = session.reserve(&actual)?;
         session.set_launcher(launcher, reservation);
     }
-    session.manage(control).await
+    session.manage(control, None).await
 }
 
 async fn release(owner: &Owner, actual: &Targets, mut gate: UnixStream) -> Result<Instant> {
@@ -321,9 +357,9 @@ impl Session {
         Ok(code)
     }
 
-    async fn manage(&mut self, control: UnixListener) -> Result<()> {
+    async fn manage(&mut self, control: UnixListener, takeover: Option<Peer>) -> Result<()> {
         let start = Instant::now();
-        let actual = match self.monitor(control).await {
+        let actual = match self.monitor(control, takeover).await {
             Ok(dead) => Some(dead),
             Err(e) => match self.tmux.inspect() {
                 Ok(t) if !t.dead => return Err(e),
@@ -367,7 +403,11 @@ impl Session {
         loop {
             match timeout_at(until, peer.read()).await {
                 Ok(Ok(Control::Receipt)) => return true,
-                Ok(Ok(Control::ClientGone | Control::Attach)) if Instant::now() < until => continue,
+                Ok(Ok(Control::ClientGone | Control::Attach | Control::Resume(_)))
+                    if Instant::now() < until =>
+                {
+                    continue;
+                }
                 _ => {
                     // An EOF after publication does not waive the recovery window.
                     sleep_until(until).await;
@@ -377,10 +417,63 @@ impl Session {
         }
     }
 
-    async fn monitor(&mut self, control: UnixListener) -> Result<Targets> {
+    async fn admit(&mut self, mut peer: Peer, request: Control, t: &Targets) -> Result<()> {
+        peer.decoder = Decoder::new(Channel::Control, Role::Launcher);
+        if t.dead && self.launcher.is_none() {
+            self.launcher = Some(peer);
+        } else if let Control::Resume(pid) = request {
+            if self.launcher.is_none() && Tmux::attached(self.owner.store(), pid).unwrap_or(false) {
+                if send(&mut peer.socket, Control::Resumed).await.is_ok() {
+                    self.launcher = Some(peer);
+                }
+            } else {
+                let _ = send(&mut peer.socket, Control::Deny).await;
+            }
+        } else if let Ok(reservation) = self.reserve(t) {
+            let ticket = self.tmux.issue_ticket()?;
+            if send(&mut peer.socket, Control::Reserved(ticket))
+                .await
+                .is_ok()
+            {
+                self.set_launcher(peer, reservation);
+            } else {
+                self.tmux.revoke_ticket()?;
+            }
+        } else {
+            let _ = send(&mut peer.socket, Control::Deny).await;
+        }
+        Ok(())
+    }
+
+    async fn monitor(&mut self, control: UnixListener, takeover: Option<Peer>) -> Result<Targets> {
         let start = Instant::now();
         let now = || start.elapsed().as_millis() as u64;
         let mut watch = self.tmux.watch()?;
+        if let Some(mut peer) = takeover {
+            let t = self.tmux.inspect()?;
+            // Cancel only pending tickets. A live client must keep proof of
+            // its completed attach for a subsequent voluntary detach.
+            self.tmux.expire_ticket()?;
+            self.tmux
+                .apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
+            self.forget_launcher();
+            if t.dead {
+                self.launcher = Some(peer);
+                return Ok(t);
+            }
+            // No panel PID was persisted. Treat any remaining pane as foreign.
+            self.owner
+                .save(&self.owner.store().record(&t, State::Released)?)?;
+            if let Ok(Ok(request @ (Control::Attach | Control::Resume(_)))) =
+                timeout(Duration::from_secs(1), peer.read()).await
+            {
+                let t = self.tmux.inspect()?;
+                self.admit(peer, request, &t).await?;
+                if t.dead {
+                    return Ok(t);
+                }
+            }
+        }
         let mut inspect = true;
         loop {
             if inspect {
@@ -445,7 +538,11 @@ impl Session {
                     // running attach-session. Only the true branch consumes the ticket.
                     let gone = matches!(result,Ok(Control::ClientGone));
                     let attached = gone && self.tmux.ticket_used().unwrap_or(false);
-                    self.tmux.revoke_ticket()?;
+                    if !gone && t.clients>0 {
+                        self.tmux.expire_ticket()?;
+                    } else {
+                        self.tmux.revoke_ticket()?;
+                    }
                     let t = self.tmux.inspect()?;
                     if t.dead { return Ok(t); }
                     let mut peer = self.launcher.take().unwrap();
@@ -464,24 +561,10 @@ impl Session {
                 }
                 (id, msg) = candidate_message(&mut self.candidates) => {
                     if !self.candidates[&id].identified {
-                        if matches!(msg, Ok(Control::Attach)) {
-                            let mut peer = self.candidates.remove(&id).unwrap();
-                            peer.decoder = Decoder::new(Channel::Control, Role::Launcher);
+                        if let Ok(request @ (Control::Attach | Control::Resume(_)))=msg {
+                            let peer = self.candidates.remove(&id).unwrap();
                             let t = self.tmux.inspect()?;
-                            if t.dead && self.launcher.is_none() {
-                                self.launcher = Some(peer);
-                                return Ok(t);
-                            }
-                            if let Ok(reservation) = self.reserve(&t) {
-                                let ticket = self.tmux.issue_ticket()?;
-                                if send(&mut peer.socket, Control::Reserved(ticket)).await.is_ok() {
-                                    self.set_launcher(peer,reservation);
-                                } else {
-                                    self.tmux.revoke_ticket()?;
-                                }
-                            } else {
-                                let _ = send(&mut peer.socket, Control::Deny).await;
-                            }
+                            self.admit(peer,request,&t).await?;
                             if t.dead { return Ok(t); }
                             continue
                         }
