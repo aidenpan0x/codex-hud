@@ -18,7 +18,21 @@ use std::{
 
 // Walk only the launcher and its detached tmux server. The CLI is
 // excluded by PID, but both of its provider children are measured.
-type Census = BTreeMap<i32, (bool, Usage)>;
+#[derive(Clone)]
+struct Process {
+    tmux: bool,
+    started: (u64, u64),
+    usage: Usage,
+}
+
+type Census = BTreeMap<i32, Process>;
+
+struct Session {
+    launcher: i32,
+    server: i32,
+    peers: [i32; 2],
+    expected: usize,
+}
 
 // libproc task CPU counters are Mach absolute ticks, not nanoseconds.
 // libc still provides this system ABI, but suggests a separate Mach crate.
@@ -52,13 +66,14 @@ fn collect(pid: i32, cli: i32, census: &mut Census) -> Result<()> {
         let ticks = info.ptinfo.pti_total_user + info.ptinfo.pti_total_system;
         census.insert(
             pid,
-            (
+            Process {
                 tmux,
-                Usage {
+                started: (info.pbsd.pbi_start_tvsec, info.pbsd.pbi_start_tvusec),
+                usage: Usage {
                     rss_bytes: info.ptinfo.pti_resident_size,
                     cpu_ns: nanos(ticks)?,
                 },
-            ),
+            },
         );
     }
     let mut children = [0i32; 64];
@@ -318,19 +333,54 @@ impl Drop for Trial {
     }
 }
 
-fn snapshot(launcher: i32, server: i32, cli: i32) -> Result<Census> {
-    // tmux query clients can terminate between listchildpids and
-    // pidinfo. Retake the entire snapshot, never accept a partial tree.
-    for attempt in 0..=10 {
-        let mut current = Census::new();
-        match collect(launcher, cli, &mut current).and_then(|_| collect(server, cli, &mut current))
-        {
-            Ok(()) => return Ok(current),
-            Err(e) if attempt == 10 => return Err(e),
-            Err(_) => sleep(Duration::from_millis(1)),
+impl Session {
+    fn snapshot(
+        &self,
+        previous: &Census,
+        mut read: impl FnMut() -> Result<Census>,
+    ) -> Result<Census> {
+        // A just-forked probe can briefly retain the provider's name.
+        // Wait for the expected baseline only BEFORE the idle interval.
+        // During the interval only retry incomplete libproc reads, e.g.
+        // a tmux query client exiting between listchildpids and pidinfo.
+        for attempt in 0..=20 {
+            if attempt > 0 {
+                sleep(Duration::from_millis(2));
+            }
+            let current = match read() {
+                Ok(c) => c,
+                Err(_) if attempt < 20 => continue,
+                Err(e) => return Err(e),
+            };
+            let count = current.values().filter(|p| !p.tmux).count();
+            let complete = count == self.expected
+                && current.len() >= count + 2
+                && current.get(&self.server).is_some_and(|p| p.tmux)
+                && [self.launcher, self.peers[0], self.peers[1]]
+                    .iter()
+                    .all(|pid| current.get(pid).is_some_and(|p| !p.tmux));
+            if !complete && previous.is_empty() && attempt < 20 {
+                continue;
+            }
+            ensure!(
+                complete,
+                "incomplete census ({count} HUD, {} total)",
+                current.len()
+            );
+            for (pid, old) in previous {
+                if !old.tmux || *pid == self.server {
+                    let new = current.get(pid).context("required process disappeared")?;
+                    ensure!(
+                        old.started == new.started && old.tmux == new.tmux,
+                        "process identity changed"
+                    );
+                    ensure!(new.usage.cpu_ns >= old.usage.cpu_ns, "CPU counter reset");
+                }
+            }
+            return Ok(current);
         }
+        unreachable!()
     }
-    unreachable!()
 }
 
 fn measure(entry: &Path, node: bool, config: &Path, smoke: bool) -> Result<(Run, usize, usize)> {
@@ -348,20 +398,37 @@ fn measure(entry: &Path, node: bool, config: &Path, smoke: bool) -> Result<(Run,
         .split_whitespace()
         .map(str::parse::<i32>)
         .collect::<Result<Vec<_>, _>>()?;
+    let [cli, first, second]: [i32; 3] = ids
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid fixture PIDs"))?;
+    let expected = if node { 4 } else { 5 };
+    let session = Session {
+        launcher,
+        server,
+        peers: [first, second],
+        expected,
+    };
     let mut idle = Vec::new();
     let mut previous = Census::new();
     let mut tmux_cpu = 0;
-    let mut observed = vec![ids[0]];
-    let epoch = Instant::now();
-    let expected = if node { 4 } else { 5 };
+    let mut observed = vec![cli];
+    let mut epoch = None;
     for second in 0..=if smoke { 2 } else { 60 } {
-        sleep(Duration::from_secs(second).saturating_sub(epoch.elapsed()));
-        let current = snapshot(launcher, server, ids[0])?;
-        let elapsed_ns = if second == 0 {
-            0
-        } else {
-            epoch.elapsed().as_nanos() as u64
-        };
+        if let Some(start) = epoch {
+            sleep(Duration::from_secs(second).saturating_sub(Instant::now().duration_since(start)));
+        }
+        let current = session
+            .snapshot(&previous, || {
+                let mut census = Census::new();
+                collect(launcher, cli, &mut census)?;
+                collect(server, cli, &mut census)?;
+                Ok(census)
+            })
+            .with_context(|| format!("idle second {second}"))?;
+        // No retries may shorten the measured interval. Record the time of
+        // the successful initial snapshot and schedule from that instant.
+        let now = Instant::now();
+        let elapsed_ns = now.duration_since(*epoch.get_or_insert(now)).as_nanos() as u64;
         ensure!(
             elapsed_ns <= second * 1_000_000_000 + 250_000_000,
             "missed sampling deadline"
@@ -369,36 +436,27 @@ fn measure(entry: &Path, node: bool, config: &Path, smoke: bool) -> Result<(Run,
 
         let mut hud = Usage::default();
         let mut tmux = Usage::default();
-        let mut count = 0;
-        for (&pid, (is_tmux, usage)) in &current {
+        for (&pid, process) in &current {
+            let usage = &process.usage;
             if !observed.contains(&pid) {
                 observed.push(pid);
             }
-            if *is_tmux {
+            if process.tmux {
                 tmux.rss_bytes += usage.rss_bytes;
-                let before = previous.get(&pid).map_or(0, |(_, u)| u.cpu_ns);
+                let before = previous
+                    .get(&pid)
+                    .filter(|p| p.started == process.started)
+                    .map_or(0, |p| p.usage.cpu_ns);
                 tmux_cpu += usage
                     .cpu_ns
                     .checked_sub(before)
                     .context("tmux counter reset")?;
             } else {
-                ensure!(
-                    second == 0 || previous.contains_key(&pid),
-                    "HUD process changed"
-                );
-                count += 1;
                 hud.rss_bytes += usage.rss_bytes;
                 hud.cpu_ns += usage.cpu_ns;
             }
         }
         tmux.cpu_ns = tmux_cpu;
-        ensure!(
-            count == expected
-                && ids[1..].iter().all(|pid| current.contains_key(pid))
-                && current.len() >= count + 2,
-            "incomplete census ({count} HUD, {} total)",
-            current.len()
-        );
         previous = current;
         idle.push(Idle {
             elapsed_ns,
@@ -483,4 +541,68 @@ fn main() -> Result<()> {
         json!({"smoke":false,"runs_each":rounds,"idle_samples_each":rounds*60,"keys_each":rounds*100,
         "node":node,"rust":rust,"checks":node.compare(&rust),"accepted":accepted}),
     )
+}
+
+#[test]
+fn transient_fork_must_clear_before_idle_can_start() {
+    let session = Session {
+        launcher: 1,
+        server: 2,
+        peers: [3, 4],
+        expected: 5,
+    };
+    let hud = Process {
+        tmux: false,
+        started: (123, 0),
+        usage: Usage {
+            cpu_ns: 200,
+            rss_bytes: 100,
+        },
+    };
+    let tmux = Process {
+        tmux: true,
+        ..hud.clone()
+    };
+    let stable = Census::from([
+        (1, hud.clone()),
+        (2, tmux.clone()),
+        (3, hud.clone()),
+        (4, hud.clone()),
+        (5, hud.clone()),
+        (6, hud.clone()),
+        (7, tmux.clone()),
+        (8, tmux.clone()),
+    ]);
+    let mut fork = stable.clone();
+    fork.insert(9, hud.clone());
+    let mut snapshots = [fork.clone(), stable.clone()].into_iter();
+    let got = session
+        .snapshot(&Census::new(), || Ok(snapshots.next().unwrap()))
+        .unwrap();
+    assert_eq!(got.len(), 8);
+    assert!(
+        session
+            .snapshot(&Census::new(), || Ok(fork.clone()))
+            .is_err()
+    );
+
+    let mut reused = stable.clone();
+    reused.get_mut(&5).unwrap().started.1 += 1;
+    assert!(session.snapshot(&stable, || Ok(reused.clone())).is_err());
+    let mut missing = stable.clone();
+    missing.remove(&3);
+    missing.insert(9, hud);
+    assert!(
+        session
+            .snapshot(&Census::new(), || Ok(missing.clone()))
+            .is_err()
+    );
+    // A new process after the idle clock starts must never be silently
+    // dropped by resampling a lower-cost tree.
+    snapshots = [fork, stable.clone()].into_iter();
+    assert!(
+        session
+            .snapshot(&stable, || Ok(snapshots.next().unwrap()))
+            .is_err()
+    );
 }
