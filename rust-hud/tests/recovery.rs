@@ -180,6 +180,65 @@ async fn wedged_owner_preserves_server() {
     finished(&s).await;
 }
 
+struct Pause(i32);
+impl Drop for Pause {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.0, libc::SIGCONT);
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_when_elected_helper_dies_before_reply() {
+    let f = Fixture::new("hold");
+    let (s, launcher) = f.live().await;
+    drop(launcher);
+    until(|| !s.dir().join("reserved").exists()).await;
+    crash(&f);
+    until(|| s.claim().is_ok()).await;
+    fs::write(f.0.path().join("kill-first"), []).unwrap();
+    exit42(&f);
+    until(|| tmux(&s, &["list-panes", "-a", "-F", "#{pane_dead}"]) == "1").await;
+    let code = foreground(&f, Some(s.id())).wait().unwrap().exit_code();
+    assert!(f.0.path().join("failed-election").exists());
+    assert_eq!(code, 42);
+    finished(&s).await;
+}
+
+#[tokio::test]
+async fn takeover_keeps_exit_for_original_launcher() {
+    let f = Fixture::new("hold");
+    let mut child = foreground(&f, None);
+    until(|| !f.calls().is_empty()).await;
+    let s = Store::open(&f.root(), &session::list(&f.root()).unwrap()[0].id).unwrap();
+    until(|| !clients(&s).is_empty()).await;
+    let pid = child.process_id().unwrap() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let guard = Pause(pid);
+    crash(&f);
+    until(|| s.claim().is_ok()).await;
+    assert!(!foreground(&f, Some(s.id())).wait().unwrap().success());
+    assert!(s.claim().is_err());
+    exit42(&f);
+    until(|| {
+        !Command::new("tmux")
+            .args(["-N", "-S"])
+            .arg(s.tmux())
+            .arg("has-session")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    })
+    .await;
+    sleep(Duration::from_millis(100)).await;
+    drop(guard);
+    assert_eq!(child.wait().unwrap().exit_code(), 42);
+    sleep(Duration::from_secs(2)).await;
+    finished(&s).await;
+}
+
 #[tokio::test]
 async fn timeout_detaches_only_own_client() {
     let f = Fixture::new("hold");
@@ -195,14 +254,6 @@ async fn timeout_detaches_only_own_client() {
     until(|| clients(&s).lines().count() == 2).await;
 
     // Freeze the foreground only until we hold the dead manager's lock.
-    struct Pause(i32);
-    impl Drop for Pause {
-        fn drop(&mut self) {
-            unsafe {
-                libc::kill(self.0, libc::SIGCONT);
-            }
-        }
-    }
     let pid = child.process_id().unwrap() as i32;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     let guard = Pause(pid);

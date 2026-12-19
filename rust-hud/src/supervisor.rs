@@ -84,6 +84,7 @@ pub async fn replace(socket: &Path) -> Result<()> {
         layout,
         panel: None,
         launcher: None,
+        awaiting_resume: false,
         expires: None,
         candidates: BTreeMap::new(),
         grant: SenderGrant::default(),
@@ -150,6 +151,7 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         layout,
         panel: Some(panel),
         launcher: None,
+        awaiting_resume: false,
         expires: None,
         candidates: BTreeMap::new(),
         grant: SenderGrant::default(),
@@ -292,6 +294,7 @@ struct Session {
     layout: Layout,
     panel: Option<Panel>,
     launcher: Option<Peer>,
+    awaiting_resume: bool,
     expires: Option<Instant>,
     candidates: BTreeMap<u64, Peer>,
     grant: SenderGrant,
@@ -331,6 +334,7 @@ impl Session {
     }
 
     fn set_launcher(&mut self, peer: Peer, reservation: Reservation) {
+        self.awaiting_resume = false;
         self.expires = Some(reservation.0);
         self.launcher = Some(peer);
         // Advisory for sessions only. Only this event loop can admit a peer.
@@ -383,7 +387,11 @@ impl Session {
             confirmed = Self::receipt(peer, written + Duration::from_secs(1)).await;
         }
         let removed = self.tmux.cleanup_verified().unwrap_or(false) || self.tmux.gone();
-        if !confirmed && let Some(peer) = &mut self.launcher {
+        if self.awaiting_resume {
+            // A competing attach cannot acknowledge the result on behalf
+            // of the original launcher that is still reconnecting.
+            sleep_until(written + Duration::from_secs(4)).await;
+        } else if !confirmed && let Some(peer) = &mut self.launcher {
             Self::receipt(peer, written + Duration::from_secs(4)).await;
         }
         self.forget_launcher();
@@ -419,11 +427,16 @@ impl Session {
 
     async fn admit(&mut self, mut peer: Peer, request: Control, t: &Targets) -> Result<()> {
         peer.decoder = Decoder::new(Channel::Control, Role::Launcher);
+        let resuming = matches!(request,Control::Resume(pid) if self.launcher.is_none() && Tmux::attached(self.owner.store(),pid).unwrap_or(false));
         if t.dead && self.launcher.is_none() {
+            if resuming {
+                self.awaiting_resume = false;
+            }
             self.launcher = Some(peer);
-        } else if let Control::Resume(pid) = request {
-            if self.launcher.is_none() && Tmux::attached(self.owner.store(), pid).unwrap_or(false) {
+        } else if matches!(request, Control::Resume(_)) {
+            if resuming {
                 if send(&mut peer.socket, Control::Resumed).await.is_ok() {
+                    self.awaiting_resume = false;
                     self.launcher = Some(peer);
                 }
             } else {
@@ -453,17 +466,16 @@ impl Session {
             let t = self.tmux.inspect()?;
             // Cancel only pending tickets. A live client must keep proof of
             // its completed attach for a subsequent voluntary detach.
-            self.tmux.expire_ticket()?;
+            let expired = self.tmux.expire_ticket()?;
+            self.awaiting_resume = !expired && t.clients > 0;
             self.tmux
                 .apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
             self.forget_launcher();
-            if t.dead {
-                self.launcher = Some(peer);
-                return Ok(t);
+            if !t.dead {
+                // No panel PID was persisted. Treat any remaining pane as foreign.
+                self.owner
+                    .save(&self.owner.store().record(&t, State::Released)?)?;
             }
-            // No panel PID was persisted. Treat any remaining pane as foreign.
-            self.owner
-                .save(&self.owner.store().record(&t, State::Released)?)?;
             if let Ok(Ok(request @ (Control::Attach | Control::Resume(_)))) =
                 timeout(Duration::from_secs(1), peer.read()).await
             {

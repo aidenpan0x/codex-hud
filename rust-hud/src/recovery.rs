@@ -52,7 +52,6 @@ pub async fn recover(store: &Store, client: Option<ClientId>) -> Result<Recovery
 }
 
 async fn reconnect(store: &Store, client: Option<ClientId>) -> Result<Recovery> {
-    let mut attempted = false;
     loop {
         if let Some(code) = check(store)? {
             return Ok(Recovery::ResultCode(code));
@@ -60,8 +59,7 @@ async fn reconnect(store: &Store, client: Option<ClientId>) -> Result<Recovery> 
         // The lock must never cross exec. Only the helper's own claim grants
         // authority to touch the listener, record or tmux server.
         let socket = match store.claim() {
-            Ok(owner) if !attempted => {
-                attempted = true;
+            Ok(owner) => {
                 drop(owner);
                 background(
                     Command::new(env::current_exe()?)
@@ -69,7 +67,6 @@ async fn reconnect(store: &Store, client: Option<ClientId>) -> Result<Recovery> 
                         .arg(store.control()),
                 )
             }
-            Ok(_) => Err(ErrorKind::WouldBlock.into()),
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 UnixStream::connect(store.control()).await
             }
@@ -90,6 +87,8 @@ async fn reconnect(store: &Store, client: Option<ClientId>) -> Result<Recovery> 
                 }
             }
         }
+        // EOF before the first reply may mean the elected process died.
+        // Recheck the result and lock within the same recovery deadline.
         sleep(Duration::from_millis(40)).await;
     }
 }

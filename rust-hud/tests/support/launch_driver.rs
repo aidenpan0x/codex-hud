@@ -109,6 +109,18 @@ async fn main() -> std::io::Result<()> {
             wait_and_exec(&socket)
         }
         "__recover" => {
+            if std::fs::rename("kill-first", "failed-election").is_ok() {
+                // Lose a claimed election before any response reaches the caller.
+                let dir = socket.parent().unwrap();
+                let store = codex_hud_rs::store::Store::open(
+                    dir.parent().unwrap(),
+                    dir.file_name().unwrap().to_str().unwrap(),
+                )?;
+                let _owner = store.claim()?;
+                unsafe {
+                    libc::raise(libc::SIGKILL);
+                }
+            }
             // Record completed takeovers, excluding unsuccessful lock contenders.
             codex_hud_rs::supervisor::replace(&socket).await?;
             std::fs::OpenOptions::new()
