@@ -388,9 +388,6 @@ impl Session {
                 if t.dead {
                     return Ok(t);
                 }
-                if t.clients > 0 {
-                    self.expires = None;
-                }
                 inspect = self.apply(LayoutEvent::Targets(&t), now()).await?;
                 if inspect {
                     continue;
@@ -420,11 +417,11 @@ impl Session {
                     }
                 }
                 _ = async { sleep_until(self.expires.unwrap()).await }, if self.expires.is_some() => {
-                    self.tmux.revoke_ticket()?;
+                    let expired = self.tmux.expire_ticket()?;
                     let t = self.tmux.inspect()?;
                     if t.dead { return Ok(t); }
                     self.expires = None;
-                    if t.clients == 0 {
+                    if expired {
                         if let Some(peer) = &mut self.launcher {
                             let _ = send(&mut peer.socket, Control::Deny).await;
                         }
@@ -444,13 +441,18 @@ impl Session {
                         }
                         _ => ()
                     }
+                    // A false if-shell condition exits successfully without
+                    // running attach-session. Only the true branch consumes the ticket.
+                    let gone = matches!(result,Ok(Control::ClientGone));
+                    let attached = gone && self.tmux.ticket_used().unwrap_or(false);
                     self.tmux.revoke_ticket()?;
                     let t = self.tmux.inspect()?;
                     if t.dead { return Ok(t); }
                     let mut peer = self.launcher.take().unwrap();
                     self.forget_launcher();
-                    if matches!(result,Ok(Control::ClientGone)) {
-                        let _ = send(&mut peer.socket, Control::Detached).await;
+                    if gone {
+                        let reply = if attached {Control::Detached} else {Control::Deny};
+                        let _ = send(&mut peer.socket, reply).await;
                     }
                     continue
                 }

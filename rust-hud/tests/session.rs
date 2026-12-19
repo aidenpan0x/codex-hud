@@ -299,6 +299,8 @@ async fn actual_client_blocks_fresh_reservation_without_launcher() -> anyhow::Re
     let (store, launcher) = f.live().await;
     drop(launcher);
     until(|| session::list(&f.root()).unwrap()[0].status == Status::Available).await;
+    let (mut pending, accepted) = reserve(&store).await;
+    assert!(accepted);
     let pty = native_pty_system().openpty(PtySize {
         rows: 28,
         cols: 100,
@@ -314,6 +316,8 @@ async fn actual_client_blocks_fresh_reservation_without_launcher() -> anyhow::Re
     let mut reader = pty.master.try_clone_reader()?;
     let drain = std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
     until(|| tmux(&store, &["list-clients", "-F", "#{client_height}"]) == "28").await;
+    sleep(Duration::from_millis(3200)).await;
+    expect(&mut pending, Control::Deny).await;
     assert!(!reserve(&store).await.1);
     assert_eq!(
         tmux(&store, &["list-clients", "-F", "#{client_height}"]),
@@ -329,15 +333,26 @@ async fn actual_client_blocks_fresh_reservation_without_launcher() -> anyhow::Re
 
 #[tokio::test]
 async fn expired_initial_grant_cannot_attach_late() -> anyhow::Result<()> {
-    delayed_client(true).await
+    delayed_client(Competitor::Attached).await
 }
 
 #[tokio::test]
 async fn expired_grant_cannot_use_another_pending_reservation() -> anyhow::Result<()> {
-    delayed_client(false).await
+    delayed_client(Competitor::Pending).await
 }
 
-async fn delayed_client(second_attached: bool) -> anyhow::Result<()> {
+#[tokio::test]
+async fn external_client_during_reservation_is_not_a_detach() -> anyhow::Result<()> {
+    delayed_client(Competitor::External).await
+}
+
+enum Competitor {
+    Attached,
+    Pending,
+    External,
+}
+
+async fn delayed_client(competitor: Competitor) -> anyhow::Result<()> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new("hold");
@@ -391,6 +406,39 @@ exec tmux "$@"
     until(|| f.0.path().join("delayed").exists()).await;
     let id = session::list(&f.root())?.remove(0).id;
     let store = Store::open(&f.root(), &id)?;
+    if matches!(competitor, Competitor::External) {
+        let pty = native_pty_system().openpty(PtySize {
+            rows: 28,
+            cols: 100,
+            ..Default::default()
+        })?;
+        let mut cmd = CommandBuilder::new("tmux");
+        cmd.env("TERM", "xterm-256color");
+        cmd.args(["-N", "-S"]);
+        cmd.arg(store.tmux());
+        cmd.args(["attach-session", "-E", "-t", &store.load()?.session]);
+        let mut external = pty.slave.spawn_command(cmd)?;
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader()?;
+        let drain = std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+        until(|| tmux(&store, &["list-clients", "-F", "#{client_height}"]) == "28").await;
+
+        fs::write(f.0.path().join("release"), [])?;
+        let status = first.wait()?;
+        let output = _output.join().unwrap();
+        assert!(!status.success(), "rejected attach returned success");
+        assert!(!String::from_utf8_lossy(&output).contains("Detached."));
+        assert_eq!(
+            tmux(&store, &["list-clients", "-F", "#{client_height}"]),
+            "28"
+        );
+        tmux(&store, &["detach-client"]);
+        external.wait()?;
+        let _ = drain.join().unwrap();
+        fs::remove_file(f.0.path().join("hold"))?;
+        finished(&store).await;
+        return Ok(());
+    }
     let first_pid = first.process_id().unwrap() as i32;
     struct Resume(i32);
     impl Drop for Resume {
@@ -405,7 +453,7 @@ exec tmux "$@"
     sleep(Duration::from_millis(3100)).await;
     until(|| session::list(&f.root()).unwrap()[0].status == Status::Available).await;
     let clients = || tmux(&store, &["list-clients", "-F", "#{client_height}"]);
-    if !second_attached {
+    if matches!(competitor, Competitor::Pending) {
         let (mut winner, accepted) = reserve(&store).await;
         assert!(accepted);
         fs::write(f.0.path().join("release"), [])?;

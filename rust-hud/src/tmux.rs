@@ -269,6 +269,27 @@ impl Tmux {
         Ok(ticket)
     }
 
+    /// Expire only the unconsumed grant on the same queue as attach.
+    /// An unrelated client can be present while this grant is still pending.
+    pub(crate) fn expire_ticket(&self) -> Result<bool> {
+        self.verify()?;
+        let previous = run(self.command()?.args([
+            "if-shell",
+            "-F",
+            "-t",
+            &self.upper,
+            "#{==:#{@hud_ticket},used}",
+            "display-message -p used",
+            "set-option -s @hud_ticket closed",
+        ]))?;
+        Ok(previous != "used")
+    }
+
+    pub(crate) fn ticket_used(&self) -> Result<bool> {
+        self.verify()?;
+        Ok(run(self.command()?.args(["show-options", "-sv", "@hud_ticket"]))? == "used")
+    }
+
     pub(crate) fn revoke_ticket(&self) -> Result<()> {
         self.set_ticket("closed")
     }
@@ -292,7 +313,7 @@ impl Tmux {
             "#{{&&:#{{==:#{{@hud_ticket}},t{ticket:x}}},#{{&&:#{{==:#{{session_attached}},0}},#{{==:#{{pane_dead}},0}}}}}}"
         );
         let attach = format!(
-            "set-option -s @hud_ticket closed ; attach-session -E -t '{}:{}'",
+            "set-option -s @hud_ticket used ; attach-session -E -t '{}:{}'",
             t.session, t.window
         );
         tokio::process::Command::new("tmux")
