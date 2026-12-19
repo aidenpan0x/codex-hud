@@ -90,6 +90,8 @@ pub struct Session {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
@@ -196,6 +198,7 @@ impl Metrics {
                 &s.model,
                 &s.effort,
                 &s.project,
+                &s.worktree,
                 &s.name,
                 &s.account_label,
                 &s.headline,

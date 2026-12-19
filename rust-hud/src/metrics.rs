@@ -316,7 +316,15 @@ pub fn sanitize(text: &str) -> String {
 fn label(s: &str) -> Option<String> {
     let s = sanitize(s);
     let s = s.trim();
-    (!s.is_empty()).then(|| s.chars().take(512).collect())
+    let mut remaining = 512;
+    let bounded: String = s
+        .graphemes(true)
+        .take_while(|g| {
+            remaining -= g.chars().count() as i64;
+            remaining >= 0
+        })
+        .collect();
+    (!bounded.is_empty()).then_some(bounded)
 }
 
 impl Display {
@@ -410,6 +418,14 @@ impl Metrics {
             }
             if d.show_session_name {
                 session.name = t.name.as_deref().and_then(label);
+            }
+            if settings.git_status.enabled && settings.git_status.show_worktree {
+                session.worktree = t
+                    .workspace
+                    .as_ref()
+                    .and_then(|w| w.git_worktree.as_deref())
+                    .and_then(|name| Path::new(name).file_name()?.to_str())
+                    .and_then(label);
             }
             if d.show_project
                 && let Some(cwd) = t.workspace.as_ref().and_then(|w| w.cwd.as_deref())

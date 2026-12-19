@@ -41,6 +41,7 @@ pub struct Thread {
 #[derive(Clone, Deserialize)]
 pub struct Workspace {
     pub cwd: Option<String>,
+    pub git_worktree: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 pub struct Model {
