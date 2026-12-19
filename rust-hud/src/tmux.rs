@@ -347,6 +347,13 @@ impl Tmux {
         Ok(targets)
     }
 
+    pub(crate) fn watch(&self) -> Result<tokio::process::Child> {
+        tokio::process::Command::from(self.command()?)
+            .args(["wait-for", "hud"])
+            .kill_on_drop(true)
+            .spawn()
+    }
+
     pub fn next_event(&mut self) -> Result<Event> {
         let current = self.inspect()?;
         if current.dead {
@@ -415,21 +422,27 @@ impl Tmux {
     }
 
     pub fn cleanup(&self) -> Result<()> {
+        self.cleanup_verified().map(|_| ())
+    }
+
+    /// True only after removing the last verified target without extra panes.
+    pub(crate) fn cleanup_verified(&self) -> Result<bool> {
         self.apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
         let verified = self.verify()?;
         if let Some(panel) = verified.panel {
             self.apply(&["kill-pane", "-t", &panel].map(Into::into))?;
         }
         if verified.upper.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let current = self.inspect()?;
         // Never kill a live gated command or an entire server. If the last known
         // pane is removed, tmux itself exits only when genuinely empty.
         if !current.extra && (current.dead || self.reservation) {
             run(self.command()?.args(["kill-pane", "-t", &self.upper]))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 

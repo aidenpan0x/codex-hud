@@ -1,0 +1,522 @@
+//! One serialized owner of the private tmux server and sender grant.
+use crate::{
+    launch::{self, Bootstrap, MAX, PREPARE, invalid, receive, send},
+    layout::{Action, Layout, LayoutEvent, height},
+    metrics::Settings,
+    ownership::SenderGrant,
+    store::{Owner, State, Store},
+    tmux::{Targets, Tmux},
+    wire::{Channel, Control, Decoder, Role},
+};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    future::pending,
+    io::{self, ErrorKind, Result},
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::{Instant, sleep_until, timeout, timeout_at},
+};
+
+struct Peer {
+    socket: UnixStream,
+    decoder: Decoder,
+}
+impl Peer {
+    fn new(socket: UnixStream, role: Role) -> Self {
+        Self {
+            socket,
+            decoder: Decoder::new(Channel::Control, role),
+        }
+    }
+    async fn read(&mut self) -> Result<Control> {
+        receive(&mut self.socket, &mut self.decoder).await
+    }
+}
+
+pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
+    let dir = socket.parent().ok_or_else(invalid)?;
+    let store = Store::open(
+        dir.parent().ok_or_else(invalid)?,
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(invalid)?,
+    )?;
+    if store.control() != socket {
+        return Err(invalid());
+    }
+    let owner = store.claim()?;
+    let listener = UnixListener::bind(socket)?;
+    run(owner, listener, settings).await
+}
+
+pub async fn supervise(owner: Owner, control: UnixListener) -> Result<()> {
+    run(owner, control, Settings::default()).await
+}
+
+fn inherited() -> Result<UnixStream> {
+    let fd = io::stdin().as_fd().try_clone_to_owned()?;
+    let socket = std::os::unix::net::UnixStream::from(fd);
+    socket.set_nonblocking(true)?;
+    UnixStream::from_std(socket)
+}
+
+async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<()> {
+    let store = owner.store();
+    // Recovery never enters the boot path. Refuse even a valid old record.
+    if !matches!(store.load(), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Err(invalid());
+    }
+    let mut tmux = None;
+    let mut launcher = Peer::new(inherited()?, Role::Launcher);
+    let preparation = async {
+        let (panel, layout, gate) = timeout(
+            PREPARE,
+            prepare(&owner, &mut tmux, &mut launcher, &settings),
+        )
+        .await??;
+        let actual = tmux.as_ref().ok_or_else(invalid)?.inspect()?;
+        let at = release(&owner, &actual, gate).await?;
+        Ok::<_, io::Error>((panel, layout, at))
+    }
+    .await;
+    let (panel, layout, released_at) = match preparation {
+        Ok(ready) => ready,
+        Err(e) => {
+            // Dropping the gate revoked permission before cleanup. The
+            // tmux socket file may outlive a successfully removed server.
+            let mut removed = false;
+            if let Some(tmux) = tmux {
+                for _ in 0..50 {
+                    if !matches!(tmux.inspect(), Ok(t) if !t.dead) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                removed = tmux.cleanup_verified().unwrap_or(false);
+            }
+            launch::discard(&owner, removed);
+            return Err(e);
+        }
+    };
+    let tmux = tmux.ok_or_else(invalid)?;
+    // A vanished launcher cannot cancel or replay a committed release.
+    let online = send(&mut launcher.socket, Control::Released).await.is_ok();
+    let mut session = Session {
+        owner,
+        tmux,
+        layout,
+        panel: Some(panel),
+        launcher: online.then_some(launcher),
+        candidates: BTreeMap::new(),
+        grant: SenderGrant::default(),
+        next: 0,
+        registration: Some(released_at + Duration::from_secs(5)),
+    };
+    session.manage(control).await
+}
+
+async fn release(owner: &Owner, actual: &Targets, mut gate: UnixStream) -> Result<Instant> {
+    let store = owner.store();
+    if actual.dead
+        || actual.extra
+        || actual.panel.is_none()
+        || store.load()? != store.record(actual, State::Preparing)?
+    {
+        return Err(invalid());
+    }
+    owner.save(&store.record(actual, State::Released)?)?;
+    let at = Instant::now();
+    // There are no retries, including if only part of the permit was written.
+    let _ = send(&mut gate, Control::Released).await;
+    Ok(at)
+}
+
+async fn prepare(
+    owner: &Owner,
+    server: &mut Option<Tmux>,
+    launcher: &mut Peer,
+    settings: &Settings,
+) -> Result<(Panel, Layout, UnixStream)> {
+    let store = owner.store();
+    let mut bytes = Vec::new();
+    BufReader::new((&mut launcher.socket).take(MAX))
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(invalid());
+    }
+    let boot: Bootstrap = serde_json::from_slice(&bytes)?;
+    if boot.v != 1 {
+        return Err(invalid());
+    }
+    let gate_path = store.dir().join("gate");
+    let listener = UnixListener::bind(&gate_path)?;
+    // create_with_upper installs remain-on-exit and the death hook on
+    // the creation command queue before we attempt to split the panel.
+    let tmux = server.insert(Tmux::create_with_upper(
+        &store.tmux(),
+        boot.size,
+        store.id(),
+        &[
+            env::current_exe()?.into_os_string(),
+            "__wait".into(),
+            gate_path.clone().into_os_string(),
+        ],
+    )?);
+    let (mut gate, _) = listener.accept().await?;
+    fs::remove_file(gate_path)?;
+    gate.write_all(&bytes).await?;
+    let h = height(
+        boot.size.1,
+        settings.display.full_panel,
+        settings.panel_height,
+    );
+    let mut panel = Panel::split(store, tmux, 1, h)?;
+    let at = Instant::now();
+    let mut layout = Layout::new(settings, 0);
+    let targets = tmux.inspect()?;
+    owner.save(&store.record(&targets, State::Preparing)?)?;
+    layout.apply(LayoutEvent::Targets(&targets), 0);
+    if timeout_at(at + Duration::from_secs(1), panel.read()).await?? != Control::Ready {
+        return Err(invalid());
+    }
+    layout.apply(LayoutEvent::Ready(1), at.elapsed().as_millis() as u64);
+    if !layout.ready() {
+        return Err(invalid());
+    }
+    send(&mut launcher.socket, Control::Prepared).await?;
+    tokio::select! {
+        msg = launcher.read() => if msg? != Control::Release { return Err(invalid()) },
+        _ = panel.read() => return Err(invalid()),
+        _ = gate.read_u8() => return Err(io::Error::other("gate terminated")),
+    }
+    Ok((panel, layout, gate))
+}
+
+/// The listener is created before split-window. Its unique pathname binds
+/// READY to that instance even if the previous child connects late.
+struct Panel {
+    id: u64,
+    pane: String,
+    path: PathBuf,
+    listener: UnixListener,
+    peer: Option<Peer>,
+}
+impl Panel {
+    fn split(store: &Store, tmux: &mut Tmux, id: u64, h: u16) -> Result<Self> {
+        let path = store.dir().join(format!("p{id}"));
+        let listener = UnixListener::bind(&path)?;
+        let pane = tmux.split_panel(
+            h,
+            &[
+                env::current_exe()?.into_os_string(),
+                "__panel".into(),
+                path.clone().into_os_string(),
+            ],
+        )?;
+        Ok(Self {
+            id,
+            pane,
+            path,
+            listener,
+            peer: None,
+        })
+    }
+    async fn read(&mut self) -> Result<Control> {
+        if self.peer.is_none() {
+            let (socket, _) = self.listener.accept().await?;
+            self.peer = Some(Peer::new(socket, Role::Panel));
+        }
+        self.peer.as_mut().unwrap().read().await
+    }
+}
+impl Drop for Panel {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct Session {
+    owner: Owner,
+    tmux: Tmux,
+    layout: Layout,
+    panel: Option<Panel>,
+    launcher: Option<Peer>,
+    candidates: BTreeMap<u64, Peer>,
+    grant: SenderGrant,
+    next: u64,
+    registration: Option<Instant>,
+}
+
+async fn candidate_message(peers: &mut BTreeMap<u64, Peer>) -> (u64, Result<Control>) {
+    if peers.is_empty() {
+        return pending().await;
+    }
+    let reads = peers
+        .iter_mut()
+        .map(|(&id, p)| Box::pin(async move { (id, p.read().await) }));
+    futures_util::future::select_all(reads).await.0
+}
+
+impl Session {
+    async fn manage(&mut self, control: UnixListener) -> Result<()> {
+        let start = Instant::now();
+        let now = || start.elapsed().as_millis() as u64;
+        let mut watch = self.tmux.watch()?;
+        let mut inspect = true;
+        loop {
+            if inspect {
+                let t = self.tmux.inspect()?;
+                if t.dead {
+                    self.owner.save_result(t.exit_code.unwrap_or(125))?;
+                    self.owner
+                        .save(&self.owner.store().record(&t, State::Exited)?)?;
+                    return self.tmux.cleanup();
+                }
+                inspect = self.apply(LayoutEvent::Targets(&t), now()).await?;
+                if inspect {
+                    continue;
+                }
+            }
+            let due = self
+                .layout
+                .deadline()
+                .map(|n| start + Duration::from_millis(n));
+            let event = tokio::select! {
+                status = watch.wait() => {
+                    if !status?.success() { return Err(invalid()) }
+                    watch = self.tmux.watch()?;
+                    inspect = true;
+                    continue
+                }
+                _ = async { sleep_until(self.registration.unwrap()).await }, if self.registration.is_some() => {
+                    self.registration = None;
+                    LayoutEvent::Disable
+                }
+                _ = async { sleep_until(due.unwrap()).await }, if due.is_some() => LayoutEvent::Tick,
+                result = async { self.panel.as_mut().unwrap().read().await }, if self.panel.is_some() => {
+                    let id = self.panel.as_ref().unwrap().id;
+                    match result {
+                        Ok(Control::Ready) => LayoutEvent::Ready(id),
+                        _ => LayoutEvent::Fault(id),
+                    }
+                }
+                result = async { self.launcher.as_mut().unwrap().read().await }, if self.launcher.is_some() => {
+                    let peer = self.launcher.as_mut().unwrap();
+                    if !matches!(result, Ok(Control::Release))
+                        || send(&mut peer.socket, Control::Released).await.is_err()
+                    {
+                        self.launcher = None;
+                    }
+                    continue
+                }
+                accepted = control.accept() => {
+                    let (s, _) = accepted?;
+                    self.next += 1;
+                    self.candidates.insert(self.next, Peer::new(s, Role::Provider));
+                    continue
+                }
+                (id, msg) = candidate_message(&mut self.candidates) => {
+                    if !self.provider(id, msg).await { continue }
+                    LayoutEvent::Disable
+                }
+            };
+            inspect = self.apply(event, now()).await?;
+        }
+    }
+
+    // True means global disable, never a transfer to another candidate.
+    async fn provider(&mut self, id: u64, msg: Result<Control>) -> bool {
+        match msg {
+            Ok(Control::Register) => {
+                if self
+                    .registration
+                    .take()
+                    .is_some_and(|t| Instant::now() >= t)
+                {
+                    return true;
+                }
+                self.grant.register(id);
+                return false;
+            }
+            Ok(Control::Claim) => {
+                let socket = &mut self.candidates.get_mut(&id).unwrap().socket;
+                let ok = if !self.layout.disabled() && self.grant.claim(id) {
+                    send(socket, Control::Grant).await.is_ok()
+                        && send(socket, Control::Visibility(self.layout.visible()))
+                            .await
+                            .is_ok()
+                } else {
+                    send(socket, Control::Deny).await.is_ok()
+                };
+                if ok {
+                    return false;
+                }
+            }
+            _ => (),
+        }
+        self.candidates.remove(&id);
+        self.grant.disconnect(id)
+    }
+
+    fn pane(&self, id: u64) -> Result<&str> {
+        self.panel
+            .as_ref()
+            .filter(|p| p.id == id)
+            .map(|p| p.pane.as_str())
+            .ok_or_else(invalid)
+    }
+
+    async fn apply(&mut self, event: LayoutEvent<'_>, now: u64) -> Result<bool> {
+        let missing =
+            matches!(event, LayoutEvent::Targets(t) if t.panel.is_none() && self.panel.is_some());
+        let mut refresh = missing;
+        if missing {
+            self.panel = None;
+        }
+        for action in self.layout.apply(event, now) {
+            match self.execute(action).await {
+                Ok(changed) => refresh |= changed,
+                Err(_) => {
+                    // An asynchronous panel exit can race any action. Drop the
+                    // data authority and recheck targets before removing a pane.
+                    self.layout.apply(LayoutEvent::Disable, now);
+                    self.candidates.clear();
+                    let _ = self.tmux.apply(&["unbind-key", "-n", "F8"].map(Into::into));
+                    if let Some(panel) = self.panel.take()
+                        && self.tmux.inspect()?.panel.as_ref() == Some(&panel.pane)
+                    {
+                        let _ = self
+                            .tmux
+                            .apply(&["kill-pane", "-t", &panel.pane].map(Into::into));
+                    }
+                    refresh = true;
+                    break;
+                }
+            }
+        }
+        if refresh {
+            self.owner.save(
+                &self
+                    .owner
+                    .store()
+                    .record(&self.tmux.inspect()?, State::Released)?,
+            )?;
+        }
+        Ok(refresh)
+    }
+
+    async fn execute(&mut self, action: Action) -> Result<bool> {
+        let mut refresh = false;
+        match action {
+            Action::Bind(id) => self.tmux.apply(
+                &[
+                    "bind-key",
+                    "-n",
+                    "F8",
+                    "send-keys",
+                    "-t",
+                    self.pane(id)?,
+                    "F8",
+                ]
+                .map(Into::into),
+            )?,
+            Action::Unbind => self
+                .tmux
+                .apply(&["unbind-key", "-n", "F8"].map(Into::into))?,
+            Action::Visibility(show) => {
+                if let Some((&id, p)) = self
+                    .candidates
+                    .iter_mut()
+                    .find(|(id, _)| self.grant.can_send(**id))
+                    && send(&mut p.socket, Control::Visibility(show))
+                        .await
+                        .is_err()
+                {
+                    self.candidates.remove(&id);
+                    self.grant.disconnect(id);
+                    return Err(invalid());
+                }
+            }
+            Action::Resize(id, h) => {
+                self.tmux.apply(
+                    &["resize-pane", "-t", self.pane(id)?, "-y", &h.to_string()].map(Into::into),
+                )?;
+                refresh = true;
+            }
+            Action::Release(id) => {
+                let pane = self.pane(id)?.to_owned();
+                if self.tmux.inspect()?.panel.as_ref() == Some(&pane) {
+                    self.tmux
+                        .apply(&["kill-pane", "-t", &pane].map(Into::into))?;
+                }
+                self.panel = None;
+                refresh = true;
+            }
+            Action::Rebuild(id, h) => {
+                let store = self.owner.store();
+                if self.tmux.inspect()?.panel.is_some() {
+                    return Err(invalid());
+                }
+                store.check_sockets()?;
+                if store.data().try_exists()? {
+                    fs::remove_file(store.data())?
+                }
+                self.panel = Some(Panel::split(store, &mut self.tmux, id, h)?);
+                refresh = true;
+            }
+        }
+        Ok(refresh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn crash_after_save_cannot_issue_a_second_permit() -> Result<()> {
+        let d = tempfile::tempdir_in("/private/tmp")?;
+        let store = Store::create(&d.path().join("sessions"))?;
+        let owner = store.claim()?;
+        let _socket = UnixListener::bind(store.tmux())?;
+        let t = Targets {
+            marker: store.id().to_owned(),
+            session: "$0".into(),
+            window: "@0".into(),
+            upper: "%0".into(),
+            upper_pid: 1,
+            panel: Some("%1".into()),
+            extra: false,
+            clients: 0,
+            width: 100,
+            height: 30,
+            upper_height: 24,
+            panel_height: 5,
+            active: true,
+            zoomed: false,
+            dead: false,
+            exit_code: None,
+        };
+        owner.save(&store.record(&t, State::Preparing)?)?;
+        let (gate, waiting) = UnixStream::pair()?;
+        drop(waiting);
+        release(&owner, &t, gate).await?;
+        drop(owner);
+        let next = store.claim()?;
+        assert_eq!(store.load()?.state, State::Released);
+        let (second, mut upper) = UnixStream::pair()?;
+        assert!(
+            release(&next, &t, second).await.is_err(),
+            "persisted release was replayed"
+        );
+        assert_eq!(upper.read(&mut [0; 1]).await?, 0);
+        Ok(())
+    }
+}

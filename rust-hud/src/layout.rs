@@ -83,6 +83,9 @@ impl Layout {
     pub fn ready(&self) -> bool {
         self.phase == Phase::Ready
     }
+    pub(crate) fn disabled(&self) -> bool {
+        self.phase == Phase::Disabled
+    }
     pub fn visible(&self) -> bool {
         self.visible
     }

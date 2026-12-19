@@ -1,11 +1,13 @@
 pub mod codex;
 pub mod delivery;
 pub mod entry;
+pub mod launch;
 pub mod layout;
 pub mod metrics;
 pub mod ownership;
 pub mod panel;
 pub mod provider;
 pub mod store;
+pub mod supervisor;
 pub mod tmux;
 pub mod wire;

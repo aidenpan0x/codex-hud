@@ -26,6 +26,7 @@ pub enum Control {
     Grant,
     Deny,
     Ready,
+    Prepared,
     Release,
     Released,
     Visibility(bool),
@@ -264,7 +265,7 @@ pub fn authorize(role: Role, msg: &Control) -> Result<()> {
     use Control::*;
     match (role, msg) {
         (Role::Launcher, Release | Receipt)
-        | (Role::Supervisor, Grant | Deny | Released | Visibility(_) | End(_))
+        | (Role::Supervisor, Grant | Deny | Prepared | Released | Visibility(_) | End(_))
         | (Role::Panel, Ready | Fault)
         | (Role::Provider, Register | Claim | Fault) => Ok(()),
         _ => Err(invalid()),

@@ -94,6 +94,7 @@ fn control_permissions_are_bound_to_the_sender() {
         (Control::Grant, vec![Supervisor]),
         (Control::Deny, vec![Supervisor]),
         (Control::Ready, vec![Panel]),
+        (Control::Prepared, vec![Supervisor]),
         (Control::Release, vec![Launcher]),
         (Control::Released, vec![Supervisor]),
         (Control::Visibility(false), vec![Supervisor]),
