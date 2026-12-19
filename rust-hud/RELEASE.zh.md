@@ -15,14 +15,14 @@ Apple Silicon 环境为 macOS 27.2.1、Rust 1.100.1、tmux 3.8a、zsh 5.9、Node
 
 使用原生 macOS 终端，先退出已有 tmux，确保终端至少有 16 行。准备官方 Codex CLI、支持 Rust 2024 的工具链和 Xcode 命令行工具。若缺少 tmux，手动运行 `brew install tmux`。仅运行 Rust HUD 无需 Node。保留旧版或跑对照测试需要 Node 22.18+。
 
-从仓库根目录进入 `rust-hud`。后文所有构建和测试命令都在这里执行。`uname -m` 在原生 Apple Silicon 终端输出 `arm64`，在 Intel 上输出 `x86_64`。每次试用使用新的版本目录。以下示例采用 Cargo 默认的 `target` 目录。
+从仓库根目录进入 `rust-hud`。后文所有构建和测试命令都在这里执行。`uname -m` 在原生 Apple Silicon 终端输出 `arm64`，在 Intel 上输出 `x86_64`。每次试用使用新的版本目录。以下示例采用 Cargo 默认的 `target` 目录。Intel 实机请将下面的赋值行改为 `TARGET=x86_64-apple-darwin`。
 
 ```sh
 cd rust-hud
 command codex --version
 tmux -V
 uname -m
-TARGET=aarch64-apple-darwin  # Intel 实机改为 x86_64-apple-darwin
+TARGET=aarch64-apple-darwin
 cargo build --release --locked --target "$TARGET"
 ```
 
@@ -112,12 +112,14 @@ cargo test --locked --test rollback -- --ignored --nocapture
 cargo test --locked --test performance
 ```
 
-单独准备干净的 `235830b` Node 基线，将 `HUD_NODE_BIN` 设为其 `codex/codex-hud.mjs` 绝对路径。同目录需保留 `config.json` 且没有 `local.json`。不要删除个人配置来准备基线。下面的脱敏记录路径仅供示例，每次选择新的输出文件。
+单独准备干净的 `235830b` Node 基线，将 `HUD_NODE_BIN` 设为其 `codex/codex-hud.mjs` 绝对路径。同目录需保留 `config.json` 且没有 `local.json`。不要删除个人配置来准备基线。每次运行都会在 `target` 下创建唯一目录，先打印脱敏记录的路径，再开始采样。
 
 ```sh
+record_dir=$(mktemp -d "target/performance-$(uname -m).XXXXXX") &&
+printf '%s\n' "$record_dir/samples.ndjson" &&
 cargo run --release --locked --target "$TARGET" --example compare -- \
   "$HUD_NODE_BIN" "$PWD/target/$TARGET/release/codex-hud-rs" \
-  > "target/performance-$(uname -m).ndjson"
+  > "$record_dir/samples.ndjson"
 ```
 
 按[规格第 9 节](../docs/superpowers/specs/2026-12-19-rust-tmux-hud-design.md)在 204 × 62 终端回放，每版交替冷启动 30 次，每次空闲 60 秒、按键 100 次。冷启动 P95 不升，空闲 RSS 中位数不超过基线的 80%，单核 CPU 最多增加 0.5 个百分点，按键延迟 P95 最多增加 5 ms。按架构保存版本、60 条采样与最后的判定。只有完整记录的 `accepted` 为 `true` 才算性能通过。缺项、中断或 `--smoke` 均保留试用状态。
