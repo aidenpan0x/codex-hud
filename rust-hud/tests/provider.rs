@@ -44,17 +44,20 @@ struct Peer {
     control: Option<BufReader<UnixStream>>,
     sockets: mpsc::UnboundedReceiver<DuplexStream>,
     task: JoinHandle<io::Result<()>>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl Peer {
     async fn start(capacity: usize) -> Self {
+        Self::with_settings(capacity, Settings::default()).await
+    }
+
+    async fn with_settings(capacity: usize, mut settings: Settings) -> Self {
         let (client, provider) = UnixStream::pair().unwrap();
         let (mcp, stdio) = io::duplex(8192);
         let (stdin, stdout) = io::split(stdio);
         let (tx, sockets) = mpsc::unbounded_channel();
         let home = tempfile::tempdir().unwrap();
-        let mut settings = Settings::default();
         settings.display.full_panel = false;
         settings.git_status.enabled = false;
         let task = tokio::spawn(run_provider_io(
@@ -74,7 +77,7 @@ impl Peer {
             control: Some(BufReader::new(client)),
             sockets,
             task,
-            _home: home,
+            home,
         };
         // No stdin bytes have been sent.
         peer.expect(Control::Register).await;
@@ -425,4 +428,45 @@ async fn hide_cancels_partial_write_before_reconnecting() {
     ack(&mut second, k).await;
     assert!(!peer.read("a", "/a").await);
     peer.finish().await;
+}
+
+#[tokio::test]
+async fn hidden_claim_cannot_replay_workspace_after_account_switch() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut settings = Settings::default();
+    settings.display.show_auth = true;
+    settings.display.show_auth_user = true;
+    settings.display.auth_user_full_email = false;
+    let mut p = Peer::with_settings(2048, settings).await;
+    let auth = p.home.path().join("auth.json");
+    let login = |name: &str| {
+        let payload =
+            URL_SAFE_NO_PAD.encode(json!({"email":format!("{name}@example.org")}).to_string());
+        let fixture =
+            json!({"auth_mode":"chatgpt","tokens":{"id_token":format!("test.{payload}.test")}});
+        std::fs::write(&auth, fixture.to_string()).unwrap();
+    };
+    login("alice");
+    p.control(Control::Visibility(false)).await;
+    let request = |workspace: &str| {
+        json!({"uri":URI,"_meta":{"com.openai/codex-statusline-state":{
+            "thread":{"id":"demo"},"account":{"workspace":{"headline":workspace}}
+        }}})
+    };
+    p.rpc("resources/read", request("workspace A")).await;
+    p.expect(Control::Claim).await;
+    p.control(Control::Grant).await;
+    assert!(p.sockets.is_empty());
+    login("bob");
+    p.control(Control::Visibility(true)).await;
+    let mut panel = p.socket().await;
+    let frame = snapshot(&mut panel).await;
+    let session = frame.metrics.session.unwrap();
+    assert_eq!(session.account_label.as_deref(), Some("bob"));
+    assert_eq!(session.headline, None);
+    ack(&mut panel, frame.key).await;
+    p.rpc("resources/read", request("workspace B")).await;
+    let session = snapshot(&mut panel).await.metrics.session.unwrap();
+    assert_eq!(session.headline.as_deref(), Some("workspace B"));
+    p.finish().await;
 }

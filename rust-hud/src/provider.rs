@@ -355,7 +355,8 @@ fn notify(stream: &UnixStream, message: Control) -> bool {
 #[derive(Default)]
 struct Candidate {
     auth: Authority,
-    visible: bool,
+    // None means the supervisor has not sent its initial visibility yet.
+    visible: Option<bool>,
     active: Option<Active>,
     latest: Option<Status>,
     generation: u64,
@@ -375,7 +376,7 @@ impl Candidate {
         };
         match message {
             Control::Visibility(show) => {
-                self.visible = show;
+                self.visible = Some(show);
                 if !show {
                     self.active = None;
                     // A hidden provider cannot check for a change of identity.
@@ -418,8 +419,14 @@ impl Candidate {
             self.generation += 1;
             self.active = None;
         }
+        // An explicit hide applies even to requests waiting for a grant.
+        // Preserve the first read while the initial decision is outstanding.
+        let hidden = match self.visible {
+            Some(visible) => !visible,
+            None => self.auth == Authority::Granted,
+        };
         if let Some(account) = &mut status.account
-            && (!settings.display.show_auth || (!self.visible && self.auth == Authority::Granted))
+            && (!settings.display.show_auth || hidden)
         {
             account.workspace = None;
         }
@@ -484,7 +491,7 @@ where
     let mut remaining: &[u8] = &[];
     loop {
         if peer.auth == Authority::Granted
-            && peer.visible
+            && peer.visible == Some(true)
             && peer.active.is_none()
             && let Some(status) = &peer.latest
         {
