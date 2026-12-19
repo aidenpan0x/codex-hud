@@ -59,6 +59,13 @@ pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
     let store = store_for(socket)?;
     let owner = store.claim()?;
     let listener = UnixListener::bind(socket)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(store.dir().join("settings.json"))?;
+    serde_json::to_writer(file, &settings)?;
     run(owner, listener, settings).await
 }
 

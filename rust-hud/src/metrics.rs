@@ -28,7 +28,7 @@ use std::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Settings {
     pub display: Display,
     pub git_status: GitStatus,
@@ -37,7 +37,7 @@ pub struct Settings {
     pub path_levels: Option<usize>,
     pub panel_height: Option<u16>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Display {
     pub full_panel: bool,
     pub show_model: bool,
@@ -73,7 +73,7 @@ pub struct Display {
     pub context_value: String,
     pub hour_cycle: String,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct GitStatus {
     pub enabled: bool,
     pub show_dirty: bool,

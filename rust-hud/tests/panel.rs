@@ -418,3 +418,13 @@ fn short_pane_puts_context_before_low_priority_detail() {
         }
     }
 }
+
+#[test]
+fn narrow_full_context_keeps_unit() {
+    let mut s = sample();
+    s.metrics.context_used_pct = Some(100);
+    for w in 27..=29 {
+        let text = lines(&s, (w, 1), &Settings::default()).join("\n");
+        assert!(text.contains("100% used"), "{w}: {text}");
+    }
+}
