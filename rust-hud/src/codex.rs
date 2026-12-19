@@ -1,0 +1,102 @@
+//! Codex CLI 0.179.0. These are stdio MCP resource requests, not panel snapshots.
+use serde::Deserialize;
+use std::{ffi::OsString, path::Path};
+
+pub const URI: &str = "ui://codex-hud/footer";
+
+/// Override the existing registration by name, preserving unrelated MCP servers.
+/// No overrides means the caller must pass through (no usable UTF-8 path).
+pub fn hud_args(socket: &Path) -> Vec<OsString> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let (Ok(command), Ok(socket)) = (serde_json::to_string(&exe), serde_json::to_string(socket))
+    else {
+        return Vec::new();
+    };
+    vec![
+        "--no-daemon".into(),
+        "-c".into(),
+        format!("mcp_servers.codex-hud.command={command}").into(),
+        "-c".into(),
+        format!(r#"mcp_servers.codex-hud.args=["provider",{socket}]"#).into(),
+        "-c".into(),
+        r#"tui.status_line_provider={server="codex-hud",tool="statusline"}"#.into(),
+    ]
+}
+
+#[derive(Deserialize)]
+pub struct Status {
+    pub thread: Option<Thread>,
+    pub account: Option<Account>,
+}
+#[derive(Deserialize)]
+pub struct Thread {
+    pub id: Option<String>,
+    pub workspace: Option<Workspace>,
+    pub model: Option<Model>,
+    pub usage: Option<Usage>,
+}
+#[derive(Deserialize)]
+pub struct Workspace {
+    pub cwd: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct Model {
+    pub id: Option<String>,
+    pub display_name: Option<String>,
+    pub reasoning_level: Option<String>,
+}
+#[derive(Deserialize)]
+pub struct Usage {
+    pub context: Option<Context>,
+}
+#[derive(Deserialize)]
+pub struct Context {
+    pub used_percentage: Option<f64>,
+    pub used_tokens: Option<u64>,
+    pub context_window_size: Option<u64>,
+}
+#[derive(Deserialize)]
+pub struct Account {
+    pub rate_limits: Option<Vec<Limits>>,
+}
+#[derive(Deserialize)]
+pub struct Limits {
+    pub limit_id: Option<String>,
+    pub primary_limit: Option<Window>,
+    pub secondary_limit: Option<Window>,
+}
+#[derive(Deserialize)]
+pub struct Window {
+    pub used_percent: Option<f64>,
+    pub window_minutes: Option<u64>,
+    pub resets_at: Option<i64>,
+}
+
+pub fn decode_status(line: &[u8]) -> serde_json::Result<Status> {
+    #[derive(Deserialize)]
+    struct Request {
+        jsonrpc: String,
+        method: String,
+        params: Params,
+    }
+    #[derive(Deserialize)]
+    struct Params {
+        uri: String,
+        #[serde(rename = "_meta")]
+        meta: Meta,
+    }
+    #[derive(Deserialize)]
+    struct Meta {
+        #[serde(rename = "com.openai/codex-statusline-state")]
+        status: Status,
+    }
+    let req: Request = serde_json::from_slice(line)?;
+    if req.jsonrpc != "2.0" || req.method != "resources/read" || req.params.uri != URI {
+        return Err(serde::de::Error::custom(
+            "expected Codex statusline resource read",
+        ));
+    }
+    Ok(req.params.meta.status)
+}
