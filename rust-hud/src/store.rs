@@ -18,7 +18,7 @@ pub struct Store {
 
 pub struct Owner {
     store: Store,
-    _lock: File,
+    lock: File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,7 +209,7 @@ impl Store {
         file.try_lock()?;
         Ok(Owner {
             store: self.clone(),
-            _lock: file,
+            lock: file,
         })
     }
 
@@ -292,6 +292,14 @@ impl Store {
     }
 }
 
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // A concurrent spawn may still share this file description until exec.
+        // Release ownership now instead of waiting for the last copy to close.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl Owner {
     pub fn store(&self) -> &Store {
         &self.store
@@ -343,6 +351,34 @@ mod tests {
         Serializer,
         ser::{Error as _, SerializeSeq},
     };
+
+    #[test]
+    fn release_during_concurrent_spawn() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let store = Store::create(&dir.path().join("private")).unwrap();
+        let owner = store.claim().unwrap();
+        // Model the open file description shared between fork and exec.
+        let inherited = owner.lock.try_clone().unwrap();
+        assert!(store.claim().is_err());
+        drop(owner);
+        let successor = store.claim().expect("reclaim before exec closes the copy");
+        drop(inherited);
+        assert!(store.claim().is_err());
+        drop(successor);
+        store.claim().unwrap();
+    }
+
+    #[test]
+    fn lock_descriptor_is_close_on_exec() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let store = Store::create(&dir.path().join("private")).unwrap();
+        let owner = store.claim().unwrap();
+        // SAFETY: the descriptor is live and F_GETFD takes no third argument.
+        let flags = unsafe { libc::fcntl(owner.lock.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
 
     #[test]
     fn reject_another_uid_even_when_mode_is_private() {
