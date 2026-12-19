@@ -1,0 +1,421 @@
+//! Private tmux transport. The caller owns the session directory and its lock.
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{Error, ErrorKind, Read, Result},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Targets {
+    pub marker: String,
+    pub session: String,
+    pub window: String,
+    pub upper: String,
+    pub upper_pid: u32,
+    pub panel: Option<String>,
+    pub extra: bool,
+    pub clients: usize,
+    pub width: u16,
+    pub height: u16,
+    pub upper_height: u16,
+    pub panel_height: u16,
+    pub active: bool,
+    pub zoomed: bool,
+    pub dead: bool,
+    pub exit_code: Option<i32>,
+}
+
+/// A notification is only a hint. Always return the authoritative snapshot.
+pub type Event = Targets;
+
+pub struct Tmux {
+    socket: PathBuf,
+    identity: (u64, u64),
+    marker: String,
+    session: String,
+    window: String,
+    upper: String,
+    upper_pid: u32,
+    panel: Option<(String, u32)>,
+    reservation: bool,
+}
+
+fn invalid() -> Error {
+    Error::new(ErrorKind::InvalidData, "invalid tmux target or response")
+}
+
+fn identity(socket: &Path) -> Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(socket)?;
+    if !meta.file_type().is_socket() {
+        return Err(invalid());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn id(value: &str, prefix: char) -> Result<String> {
+    value
+        .strip_prefix(prefix)
+        .ok_or_else(invalid)?
+        .parse::<u32>()
+        .map_err(|_| invalid())?;
+    Ok(value.to_owned())
+}
+
+fn number<T: std::str::FromStr>(value: &str) -> Result<T> {
+    value.parse().map_err(|_| invalid())
+}
+
+// tmux parses an argument ending in ';' as a command separator, and a
+// single argument as shell source. Only launch the internal helpers here.
+// The gated helper receives opaque Codex arguments over its control channel.
+fn helper(argv: &[OsString]) -> Result<()> {
+    if argv.len() < 2
+        || argv[0].is_empty()
+        || argv.iter().any(|a| a.as_encoded_bytes().ends_with(b";"))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn client(socket: &Path, first: bool) -> Command {
+    let mut cmd = Command::new("tmux");
+    cmd.env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    if first {
+        cmd.args(["-f", "/dev/null"]);
+    } else {
+        cmd.arg("-N");
+    }
+    cmd.arg("-S").arg(socket);
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Result<String> {
+    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    // Output is normally one or two fixed-field rows. Never wait indefinitely
+    // for a wedged server (including a server emitting excessive output).
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(Error::other("tmux command failed"));
+            }
+            let mut text = String::new();
+            child
+                .stdout
+                .take()
+                .ok_or_else(invalid)?
+                .read_to_string(&mut text)?;
+            return Ok(text.trim_end_matches('\n').to_owned());
+        }
+        if start.elapsed() >= Duration::from_secs(1) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl Tmux {
+    /// Reserve a private upper pane. Real launches use create_with_upper
+    /// to supply the session's marker and its waiting helper.
+    pub fn create(socket: &Path, size: (u16, u16)) -> Result<Self> {
+        let mut bytes = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let mut server = Self::create_with_upper(
+            socket,
+            size,
+            &format!("{:032x}", u128::from_ne_bytes(bytes)),
+            &["/bin/cat".into(), "-u".into()],
+        )?;
+        server.reservation = true;
+        Ok(server)
+    }
+
+    pub fn create_with_upper(
+        socket: &Path,
+        (width, height): (u16, u16),
+        marker: &str,
+        argv: &[OsString],
+    ) -> Result<Self> {
+        if !socket.is_absolute()
+            || width == 0
+            || height == 0
+            || marker.is_empty()
+            || !marker
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err(invalid());
+        }
+        match fs::symlink_metadata(socket) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+        }
+        helper(argv)?;
+        // Install retention and hooks on the same command queue as creation,
+        // before the event loop can reap even an immediately exiting child.
+        let mut cmd = client(socket, true);
+        cmd.args([
+            "new-session",
+            "-dP",
+            "-F",
+            "#{session_id} #{window_id} #{pane_id} #{pane_pid}",
+            "-x",
+            &width.to_string(),
+            "-y",
+            &height.to_string(),
+            "--",
+        ])
+        .args(argv)
+        .args([";", "set", "-p", "remain-on-exit", "on"])
+        .args([";", "set", "-s", "@hud", marker])
+        .args([";", "set", "-s", "exit-unattached", "off"])
+        .args([";", "set", "-g", "destroy-unattached", "off"])
+        .args([";", "set", "-g", "status", "off"])
+        .args([";", "set", "-g", "mouse", "off"])
+        .args([";", "unbind-key", "-a", "-T", "root"])
+        .args([";", "unbind-key", "-a", "-T", "prefix"])
+        .args([";", "bind-key", "d", "detach-client"])
+        .args([";", "bind-key", "[", "copy-mode"])
+        .args([";", "bind-key", "]", "paste-buffer", "-p"])
+        .args([";", "bind-key", "C-b", "send-prefix"])
+        .args([";", "bind-key", "z", "resize-pane", "-Z"]);
+        for hook in [
+            "pane-died",
+            "pane-exited",
+            "client-attached",
+            "client-detached",
+            "window-layout-changed",
+            "window-resized",
+            "session-window-changed",
+            "window-linked",
+            "window-unlinked",
+            "session-created",
+            "session-closed",
+        ] {
+            cmd.args([";", "set-hook", "-g", hook, "wait-for -S hud"]);
+        }
+        let output = run(&mut cmd)?;
+        let [session, window, upper, pid] = output.split_whitespace().collect::<Vec<_>>()[..]
+        else {
+            return Err(invalid());
+        };
+        let server = Self {
+            socket: socket.into(),
+            identity: identity(socket)?,
+            marker: marker.into(),
+            session: id(session, '$')?,
+            window: id(window, '@')?,
+            upper: id(upper, '%')?,
+            upper_pid: number(pid)?,
+            panel: None,
+            reservation: false,
+        };
+        server.inspect()?;
+        Ok(server)
+    }
+
+    fn command(&self) -> Result<Command> {
+        if identity(&self.socket)? != self.identity {
+            return Err(invalid());
+        }
+        Ok(client(&self.socket, false))
+    }
+
+    pub fn inspect(&self) -> Result<Targets> {
+        let rows=run(self.command()?.args(["list-panes","-a","-F",concat!(
+            "#{@hud}|#{session_id}|#{window_id}|#{pane_id}|#{pane_pid}|#{session_attached}|",
+            "#{window_width}|#{window_height}|#{pane_height}|#{window_active}|#{window_zoomed_flag}|",
+            "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}"
+        )]))?;
+        let mut upper_state = None;
+        let mut panel = None;
+        let mut panel_height = 0;
+        let mut extra = false;
+        for row in rows.lines() {
+            let [
+                marker,
+                session,
+                window,
+                pane,
+                pid,
+                clients,
+                width,
+                height,
+                ph,
+                active,
+                zoomed,
+                dead,
+                status,
+                signal,
+            ] = row.split('|').collect::<Vec<_>>()[..]
+            else {
+                return Err(invalid());
+            };
+            if session != self.session || window != self.window {
+                extra = true;
+                continue;
+            }
+            if marker != self.marker {
+                return Err(invalid());
+            }
+            if pane == self.upper {
+                let dead = match dead {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(invalid()),
+                };
+                if (!dead || !pid.is_empty()) && number::<u32>(pid)? != self.upper_pid {
+                    return Err(invalid());
+                }
+                upper_state = Some(Targets {
+                    marker: marker.into(),
+                    session: session.into(),
+                    window: window.into(),
+                    upper: pane.into(),
+                    upper_pid: self.upper_pid,
+                    panel: None,
+                    extra: false,
+                    clients: number(clients)?,
+                    width: number(width)?,
+                    height: number(height)?,
+                    upper_height: number(ph)?,
+                    panel_height: 0,
+                    active: active == "1",
+                    zoomed: zoomed == "1",
+                    dead,
+                    exit_code: if dead {
+                        exit_code(status, signal)
+                    } else {
+                        None
+                    },
+                });
+            } else if self
+                .panel
+                .as_ref()
+                .is_some_and(|(p, n)| pane == p && pid.parse::<u32>() == Ok(*n))
+            {
+                panel = Some(pane.to_owned());
+                panel_height = number(ph)?;
+            } else {
+                extra = true;
+            }
+        }
+        let mut targets = upper_state.ok_or_else(invalid)?;
+        targets.panel = panel;
+        targets.panel_height = panel_height;
+        targets.extra = extra;
+        Ok(targets)
+    }
+
+    pub fn next_event(&mut self) -> Result<Event> {
+        let current = self.inspect()?;
+        if current.dead {
+            return Ok(current);
+        }
+        let status = self.command()?.args(["wait-for", "hud"]).status()?;
+        if !status.success() {
+            return Err(Error::other("tmux event channel closed"));
+        }
+        self.inspect()
+    }
+
+    pub fn split_panel(&mut self, height: u16, argv: &[OsString]) -> Result<String> {
+        helper(argv)?;
+        let current = self.inspect()?;
+        if current.extra
+            || current.dead
+            || current.panel.is_some()
+            || height == 0
+            || height > current.height.saturating_sub(13)
+        {
+            return Err(invalid());
+        }
+        let output = run(self
+            .command()?
+            .args([
+                "split-window",
+                "-dvP",
+                "-F",
+                "#{pane_id} #{pane_pid}",
+                "-t",
+                &self.upper,
+                "-l",
+                &height.to_string(),
+                "--",
+            ])
+            .args(argv))?;
+        let (pane, pid) = output.split_once(' ').ok_or_else(invalid)?;
+        self.panel = Some((id(pane, '%')?, number(pid)?));
+        Ok(pane.into())
+    }
+
+    /// Exact adapter operations only. No arbitrary command, target or suffix.
+    pub fn apply(&self, args: &[OsString]) -> Result<()> {
+        let current = self.inspect()?;
+        let words = args
+            .iter()
+            .map(|a| a.to_str().ok_or_else(invalid))
+            .collect::<Result<Vec<_>>>()?;
+        let can_layout = !current.extra && !current.dead;
+        match words.as_slice() {
+            ["unbind-key", "-n", "F8"] => {}
+            ["kill-pane", "-t", p] if current.panel.as_deref() == Some(*p) => {}
+            ["bind-key", "-n", "F8", "send-keys", "-t", p, "F8"]
+                if can_layout && current.panel.as_deref() == Some(*p) => {}
+            ["resize-pane", "-t", p, "-y", h]
+                if can_layout
+                    && current.panel.as_deref() == Some(*p)
+                    && (1..=current.height.saturating_sub(13)).contains(&number(h)?) => {}
+            _ => return Err(invalid()),
+        }
+        run(self.command()?.args(args))?;
+        Ok(())
+    }
+
+    pub fn cleanup(&self) -> Result<()> {
+        self.apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
+        if let Some(panel) = self.inspect()?.panel {
+            self.apply(&["kill-pane", "-t", &panel].map(Into::into))?;
+        }
+        let current = self.inspect()?;
+        // Never kill a live gated command or an entire server. If the last known
+        // pane is removed, tmux itself exits only when genuinely empty.
+        if !current.extra && (current.dead || self.reservation) {
+            run(self.command()?.args(["kill-pane", "-t", &self.upper]))?;
+        }
+        Ok(())
+    }
+}
+
+fn exit_code(status: &str, signal: &str) -> Option<i32> {
+    if signal.is_empty() || signal == "0" {
+        return Some(status.parse::<u8>().ok()?.into());
+    }
+    // macOS tmux reports lower-case Darwin signal names, older versions
+    // may print the number or a SIG-prefixed name.
+    const SIGNALS: [&str; 31] = [
+        "hup", "int", "quit", "ill", "trap", "abrt", "emt", "fpe", "kill", "bus", "segv", "sys",
+        "pipe", "alrm", "term", "urg", "stop", "tstp", "cont", "chld", "ttin", "ttou", "io",
+        "xcpu", "xfsz", "vtalrm", "prof", "winch", "info", "usr1", "usr2",
+    ];
+    let signal = signal.to_ascii_lowercase();
+    let signal = signal.strip_prefix("sig").unwrap_or(&signal);
+    let n = signal
+        .parse::<usize>()
+        .ok()
+        .or_else(|| SIGNALS.iter().position(|s| *s == signal).map(|i| i + 1))?;
+    (1..=SIGNALS.len()).contains(&n).then_some(128 + n as i32)
+}
