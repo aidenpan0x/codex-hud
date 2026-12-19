@@ -35,6 +35,23 @@ pub struct Summary {
 pub struct Resources {
     pub rss_median_bytes: f64,
     pub cpu_percent: f64,
+    #[serde(skip)]
+    cpu_ns: u64,
+    #[serde(skip)]
+    wall_ns: u64,
+}
+
+impl Resources {
+    fn within_cpu_limit(&self, rust: &Self) -> bool {
+        // Cross-multiply the measured ratios. An extra 0.5 percentage
+        // points is 1/200 of a core. Floor only after multiplication,
+        // since both sides of the comparison are integer counts.
+        let node_wall = u128::from(self.wall_ns);
+        let rust_wall = u128::from(rust.wall_ns);
+        let baseline = u128::from(self.cpu_ns) * rust_wall;
+        let allowance = node_wall * rust_wall / 200;
+        u128::from(rust.cpu_ns) * node_wall <= baseline.saturating_add(allowance)
+    }
 }
 
 #[derive(Serialize)]
@@ -50,7 +67,7 @@ impl Summary {
         Verdict {
             cold: rust.cold_p95_ns <= self.cold_p95_ns,
             rss: rust.hud.rss_median_bytes * 5. <= self.hud.rss_median_bytes * 4.,
-            cpu: rust.hud.cpu_percent <= self.hud.cpu_percent + 0.5,
+            cpu: self.hud.within_cpu_limit(&rust.hud),
             latency: rust.key_p95_ns <= self.key_p95_ns.saturating_add(5_000_000),
         }
     }
@@ -119,6 +136,12 @@ fn resources(samples: &Samples, select: fn(&Idle) -> &Usage) -> Result<Resources
     let i = rss.len() / 2;
     Ok(Resources {
         rss_median_bytes: (rss[i - 1] as f64 + rss[i] as f64) / 2.,
-        cpu_percent: (cpu * 100) as f64 / wall as f64,
+        cpu_ns: cpu
+            .try_into()
+            .map_err(|_| Error::other("CPU duration overflow"))?,
+        wall_ns: wall
+            .try_into()
+            .map_err(|_| Error::other("wall duration overflow"))?,
+        cpu_percent: cpu as f64 * 100. / wall as f64,
     })
 }

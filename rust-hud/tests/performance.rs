@@ -1,6 +1,6 @@
 use codex_hud_rs::performance::{Idle, Run, Samples, Usage, evaluate, summarize};
 
-fn samples(rss: u64, cpu_ms: u64, key_ms: u64) -> Samples {
+fn samples(rss: u64, cpu_ns: u64, key_ms: u64) -> Samples {
     vec![
         Run {
             cold_ns: 200_000_000,
@@ -9,7 +9,7 @@ fn samples(rss: u64, cpu_ms: u64, key_ms: u64) -> Samples {
                     elapsed_ns: sec * 1_000_000_000,
                     hud: Usage {
                         rss_bytes: rss,
-                        cpu_ns: sec * cpu_ms * 1_000_000
+                        cpu_ns: sec * cpu_ns
                     },
                     tmux: Usage {
                         rss_bytes: 5000,
@@ -25,8 +25,8 @@ fn samples(rss: u64, cpu_ms: u64, key_ms: u64) -> Samples {
 
 #[test]
 fn refuse_incomplete_or_regressed_samples() {
-    let node = samples(1000, 10, 4);
-    let at_limits = samples(800, 15, 9);
+    let node = samples(1000, 10_000_000, 4);
+    let at_limits = samples(800, 15_000_000, 9);
     assert!(evaluate(&node, &at_limits).unwrap());
     for regress in [
         |run: &mut Run| run.cold_ns += 1,
@@ -56,8 +56,17 @@ fn refuse_incomplete_or_regressed_samples() {
 }
 
 #[test]
+fn fractional_cpu_boundary_is_exact_to_one_nanosecond() {
+    let node = samples(1000, 1_800_000, 4);
+    let mut rust = samples(800, 6_800_000, 4);
+    assert!(evaluate(&node, &rust).unwrap());
+    rust[0].idle[60].hud.cpu_ns += 1;
+    assert!(!evaluate(&node, &rust).unwrap());
+}
+
+#[test]
 fn pooled_nearest_rank_and_median_exclude_initial_snapshot_and_tmux() {
-    let mut runs = samples(800, 10, 4);
+    let mut runs = samples(800, 10_000_000, 4);
     for (i, r) in runs.iter_mut().enumerate() {
         r.cold_ns = 30 - i as u64;
         for (j, v) in r.key_ns.iter_mut().enumerate() {
