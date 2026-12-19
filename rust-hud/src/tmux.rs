@@ -259,6 +259,52 @@ impl Tmux {
         .inspect()
     }
 
+    /// The gate lives in the server that will execute attach-session. Closing
+    /// the launcher socket cannot cancel an already forked, suspended client.
+    pub(crate) fn issue_ticket(&self) -> Result<u64> {
+        let mut bytes = [0u8; 8];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let ticket = u64::from_ne_bytes(bytes);
+        self.set_ticket(&format!("t{ticket:x}"))?;
+        Ok(ticket)
+    }
+
+    pub(crate) fn revoke_ticket(&self) -> Result<()> {
+        self.set_ticket("closed")
+    }
+
+    fn set_ticket(&self, value: &str) -> Result<()> {
+        self.verify()?;
+        run(self
+            .command()?
+            .args(["set-option", "-s", "@hud_ticket", value]))?;
+        Ok(())
+    }
+
+    pub(crate) fn attach(
+        store: &crate::store::Store,
+        t: &Targets,
+        ticket: u64,
+    ) -> Result<tokio::process::Child> {
+        // if-shell -F evaluates the format inside tmux, with no shell. Its
+        // command list contains only validated numeric tmux IDs.
+        let condition = format!(
+            "#{{&&:#{{==:#{{@hud_ticket}},t{ticket:x}}},#{{&&:#{{==:#{{session_attached}},0}},#{{==:#{{pane_dead}},0}}}}}}"
+        );
+        let attach = format!(
+            "set-option -s @hud_ticket closed ; attach-session -E -t '{}:{}'",
+            t.session, t.window
+        );
+        tokio::process::Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-N", "-S"])
+            .arg(store.tmux())
+            .args(["if-shell", "-F", "-t", &t.upper, &condition, &attach])
+            .kill_on_drop(true)
+            .spawn()
+    }
+
     pub(crate) fn attached(store: &crate::store::Store, pid: u32) -> Result<bool> {
         let t = Self::recorded_upper(store)?;
         if t.clients == 0 {

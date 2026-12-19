@@ -95,6 +95,7 @@ fn control_permissions_are_bound_to_the_sender() {
         (Control::Deny, vec![Supervisor]),
         (Control::Ready, vec![Panel]),
         (Control::Prepared, vec![Supervisor]),
+        (Control::Reserved(42), vec![Supervisor]),
         (Control::Attach, vec![Launcher]),
         (Control::ClientGone, vec![Launcher]),
         (Control::Detached, vec![Supervisor]),

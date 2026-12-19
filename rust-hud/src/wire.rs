@@ -30,6 +30,7 @@ pub enum Control {
     Release,
     Released,
     Attach,
+    Reserved(u64),
     ClientGone,
     Detached,
     Retained,
@@ -271,7 +272,8 @@ pub fn authorize(role: Role, msg: &Control) -> Result<()> {
         (Role::Launcher, Release | Receipt | Attach | ClientGone)
         | (
             Role::Supervisor,
-            Grant | Deny | Prepared | Released | Detached | Retained | Visibility(_) | End(_),
+            Grant | Deny | Reserved(_) | Prepared | Released | Detached | Retained | Visibility(_)
+            | End(_),
         )
         | (Role::Panel, Ready | Fault)
         | (Role::Provider, Register | Claim | Fault) => Ok(()),

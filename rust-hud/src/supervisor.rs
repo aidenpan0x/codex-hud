@@ -420,6 +420,7 @@ impl Session {
                     }
                 }
                 _ = async { sleep_until(self.expires.unwrap()).await }, if self.expires.is_some() => {
+                    self.tmux.revoke_ticket()?;
                     let t = self.tmux.inspect()?;
                     if t.dead { return Ok(t); }
                     self.expires = None;
@@ -437,15 +438,20 @@ impl Session {
                     let peer = self.launcher.as_mut().unwrap();
                     match result {
                         Ok(Control::Release) if send(&mut peer.socket, Control::Released).await.is_ok() => continue,
-                        Ok(Control::Attach) if self.expires.is_some() && t.clients == 0 => {
-                            if send(&mut peer.socket, Control::Grant).await.is_ok() { continue; }
-                        }
-                        Ok(Control::ClientGone) => {
-                            let _ = send(&mut peer.socket, Control::Detached).await;
+                        Ok(Control::Attach) if self.expires.is_some_and(|at| Instant::now()<at) && t.clients == 0 => {
+                            let ticket = self.tmux.issue_ticket()?;
+                            if send(&mut peer.socket, Control::Reserved(ticket)).await.is_ok() { continue; }
                         }
                         _ => ()
                     }
+                    self.tmux.revoke_ticket()?;
+                    let t = self.tmux.inspect()?;
+                    if t.dead { return Ok(t); }
+                    let mut peer = self.launcher.take().unwrap();
                     self.forget_launcher();
+                    if matches!(result,Ok(Control::ClientGone)) {
+                        let _ = send(&mut peer.socket, Control::Detached).await;
+                    }
                     continue
                 }
                 accepted = control.accept() => {
@@ -465,8 +471,11 @@ impl Session {
                                 return Ok(t);
                             }
                             if let Ok(reservation) = self.reserve(&t) {
-                                if send(&mut peer.socket, Control::Grant).await.is_ok() {
+                                let ticket = self.tmux.issue_ticket()?;
+                                if send(&mut peer.socket, Control::Reserved(ticket)).await.is_ok() {
                                     self.set_launcher(peer,reservation);
+                                } else {
+                                    self.tmux.revoke_ticket()?;
                                 }
                             } else {
                                 let _ = send(&mut peer.socket, Control::Deny).await;

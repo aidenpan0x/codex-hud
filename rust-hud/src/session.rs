@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     net::UnixStream,
-    process::{Child, Command},
+    process::Child,
     time::{Instant, sleep_until, timeout},
 };
 
@@ -158,7 +158,7 @@ pub async fn join(store: &Store, control: impl Into<Handoff>) -> Result<i32> {
             Control::Released if release_pending && client.is_none() && detached.is_none() => {
                 release_pending = false;
             }
-            Control::Grant if client.is_none() && detached.is_none() => {
+            Control::Reserved(ticket) if client.is_none() && detached.is_none() => {
                 let Ok(target) = Tmux::recorded_upper(store) else {
                     // A fast exit may already be queued ahead of cleanup.
                     detached = Some(false);
@@ -173,21 +173,7 @@ pub async fn join(store: &Store, control: impl Into<Handoff>) -> Result<i32> {
                     let _ = send(&mut control, Control::ClientGone).await;
                     continue;
                 }
-                client = Some(
-                    Command::new("tmux")
-                        .env_remove("TMUX")
-                        .env_remove("TMUX_PANE")
-                        .args(["-N", "-S"])
-                        .arg(store.tmux())
-                        .args([
-                            "attach-session",
-                            "-E",
-                            "-t",
-                            &format!("{}:{}", target.session, target.window),
-                        ])
-                        .kill_on_drop(true)
-                        .spawn()?,
-                );
+                client = Some(Tmux::attach(store, &target, ticket)?);
             }
             Control::Deny => {
                 if let Some(child) = &mut client {

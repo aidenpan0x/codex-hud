@@ -14,11 +14,18 @@ fn tmux(store: &Store, args: &[&str]) -> String {
 async fn reserve(store: &Store) -> (UnixStream, bool) {
     let mut control = UnixStream::connect(store.control()).await.unwrap();
     control.write_all(&frame(Control::Attach)).await.unwrap();
-    let mut reply = vec![0; frame(Control::Grant).len()];
-    let granted = matches!(
-        timeout(Duration::from_secs(1), control.read_exact(&mut reply)).await,
-        Ok(Ok(_))
-    ) && reply == frame(Control::Grant);
+    use codex_hud_rs::wire::{Channel, Decoder, Role};
+    let mut decoder = Decoder::new(Channel::Control, Role::Supervisor);
+    let granted = timeout(Duration::from_secs(1), async {
+        loop {
+            let byte = control.read_u8().await.unwrap();
+            if let Some(Frame::Control { message }) = decoder.push(&[byte]).unwrap().pop() {
+                break matches!(message, Control::Reserved(_));
+            }
+        }
+    })
+    .await
+    .unwrap();
     (control, granted)
 }
 
@@ -322,6 +329,15 @@ async fn actual_client_blocks_fresh_reservation_without_launcher() -> anyhow::Re
 
 #[tokio::test]
 async fn expired_initial_grant_cannot_attach_late() -> anyhow::Result<()> {
+    delayed_client(true).await
+}
+
+#[tokio::test]
+async fn expired_grant_cannot_use_another_pending_reservation() -> anyhow::Result<()> {
+    delayed_client(false).await
+}
+
+async fn delayed_client(second_attached: bool) -> anyhow::Result<()> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new("hold");
@@ -360,12 +376,13 @@ async fn expired_initial_grant_cannot_attach_late() -> anyhow::Result<()> {
         &script,
         r#"#!/bin/sh
 PATH=${PATH#*:}
-if [ "$4" = attach-session ]; then
+case "$*" in *attach-session*)
     trap '' TERM
     touch delayed
     while [ ! -f release ]; do sleep 0.01; done
     trap - TERM
-fi
+    ;;
+esac
 exec tmux "$@"
 "#,
     )?;
@@ -374,15 +391,45 @@ exec tmux "$@"
     until(|| f.0.path().join("delayed").exists()).await;
     let id = session::list(&f.root())?.remove(0).id;
     let store = Store::open(&f.root(), &id)?;
+    let first_pid = first.process_id().unwrap() as i32;
+    struct Resume(i32);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGCONT);
+            }
+        }
+    }
+    assert_eq!(unsafe { libc::kill(first_pid, libc::SIGSTOP) }, 0);
+    let resume = Resume(first_pid);
     sleep(Duration::from_millis(3100)).await;
     until(|| session::list(&f.root()).unwrap()[0].status == Status::Available).await;
-    let (mut second, _output2) = spawn(Some(&id), 40)?;
     let clients = || tmux(&store, &["list-clients", "-F", "#{client_height}"]);
+    if !second_attached {
+        let (mut winner, accepted) = reserve(&store).await;
+        assert!(accepted);
+        fs::write(f.0.path().join("release"), [])?;
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(clients(), "");
+        drop(resume);
+        assert!(!first.wait()?.success());
+        fs::remove_file(f.0.path().join("hold"))?;
+        expect(&mut winner, Control::End(0)).await;
+        winner.write_all(&frame(Control::Receipt)).await?;
+        finished(&store).await;
+        return Ok(());
+    }
+    let (mut second, _output2) = spawn(Some(&id), 40)?;
     until(|| clients() == "40").await;
     fs::write(f.0.path().join("release"), [])?;
     sleep(Duration::from_millis(200)).await;
     assert_eq!(clients(), "40");
-    assert!(first.try_wait()?.is_some_and(|code| !code.success()));
+    assert_eq!(
+        tmux(&store, &["display-message", "-p", "#{window_height}"]),
+        "40"
+    );
+    drop(resume);
+    assert!(!first.wait()?.success());
     fs::remove_file(f.0.path().join("hold"))?;
     assert_eq!(second.wait()?.exit_code(), 0);
     finished(&store).await;
