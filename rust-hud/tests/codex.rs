@@ -32,10 +32,8 @@ fn scoped_command_and_status() {
         Some(0.0)
     );
     assert!(decode_status(br#"{"v":1,"type":"snapshot"}"#).is_err());
-    assert!(
-        decode_status(
-            br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"bad"}}"#
-        )
-        .is_err()
-    );
+    let wrong_uri = std::str::from_utf8(line)
+        .unwrap()
+        .replace(codex_hud_rs::codex::URI, "bad");
+    assert!(decode_status(wrong_uri.as_bytes()).is_err());
 }

@@ -25,12 +25,12 @@ pub fn hud_args(socket: &Path) -> Vec<OsString> {
     ]
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Status {
     pub thread: Option<Thread>,
     pub account: Option<Account>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Thread {
     pub id: Option<String>,
     pub name: Option<String>,
@@ -38,23 +38,23 @@ pub struct Thread {
     pub model: Option<Model>,
     pub usage: Option<Usage>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Workspace {
     pub cwd: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Model {
     pub id: Option<String>,
     pub display_name: Option<String>,
     pub reasoning_level: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Usage {
     pub context: Option<Context>,
     pub total: Option<Total>,
     pub cost: Option<Cost>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Total {
     pub total_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -62,33 +62,33 @@ pub struct Total {
     pub cache_write_input_tokens: Option<u64>,
     pub other_input_tokens: Option<u64>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Cost {
     pub total_cost_usd: Option<serde_json::Number>,
     pub total_credits: Option<serde_json::Number>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Context {
     pub used_percentage: Option<f64>,
     pub used_tokens: Option<u64>,
     pub context_window_size: Option<u64>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Account {
     pub rate_limits: Option<Vec<Limits>>,
     pub workspace: Option<AccountWorkspace>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AccountWorkspace {
     pub headline: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Limits {
     pub limit_id: Option<String>,
     pub primary_limit: Option<Window>,
     pub secondary_limit: Option<Window>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Window {
     pub used_percent: Option<f64>,
     pub window_minutes: Option<u64>,

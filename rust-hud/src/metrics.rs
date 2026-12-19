@@ -391,7 +391,7 @@ impl Metrics {
         (ms > 0).then(|| output as f64 * 1000.0 / ms as f64)
     }
 
-    fn refresh(&mut self, status: Status, settings: &Settings) {
+    pub(crate) fn refresh(&mut self, status: Status, settings: &Settings) {
         let mut session = Session::default();
         let d = &settings.display;
         let thread = status.thread;

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+tokio = { version = "1", features = ["rt", "io-std", "io-util", "macros", "net", "sync", "time"] }
 tempfile = "3"
 libc = "0.2"
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
@@ -15,6 +16,7 @@ time = { version = "0.3", features = ["formatting"] }
 unicode-segmentation = "1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 anyhow = "1"
 portable-pty = "0.9"
 vt100 = "0.16"
