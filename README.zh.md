@@ -8,7 +8,7 @@
 ◈ Model   [GPT-Demo ◑ high] │ Standard │ Daybreak off │ ● working
 ⑂ Project /workspace/demo │ openai │ v0.179.0
 ◷ Usage   5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
-⑂ Git     git:(main*)                             ◌ Context █░░░░░░░░░░░░░░░░░░░ 3% (9k/258k) used
+⑂ Git     git:(main* ↑1 [+33 -43]) │              ◌ Context █░░░░░░░░░░░░░░░░░░░ 3% (9k/258k) used
 ⓘ Tokens  ↓ 79,400 in │ ↑ 371 out │ 79,771 total  ⓘ Cache   read 70,000 │ write 0 │ other 9,400 │ hit 88.2%
 ⓘ Session Refine the footer                       ⓘ Thread  fixture-a │ standard │ UI v1
 ⓘ Access  Workspace │ FS restricted               ⓘ Review  on-request │ reviewer user

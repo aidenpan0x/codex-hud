@@ -374,6 +374,38 @@ async fn failed_draw_has_no_ack() {
 }
 
 #[test]
+fn git_line_summary_separates_inline_context_only() {
+    let mut s = sample();
+    let mut cfg = Settings::default();
+    s.metrics.git = Some(Box::new(codex_hud_rs::wire::Git {
+        branch: Some("main".into()),
+        modified: Some(2),
+        ahead: Some(1),
+        behind: Some(0),
+        insertions: Some(33),
+        deletions: Some(43),
+        ..Default::default()
+    }));
+    let wide = lines(&s, (204, 10), &cfg);
+    assert!(
+        wide.iter()
+            .any(|row| row.contains("git:(main* ↑1 [+33 -43]) │ ") && row.contains("Context"))
+    );
+    let split = lines(&s, (55, 10), &cfg);
+    assert!(
+        split
+            .iter()
+            .any(|row| row.ends_with("git:(main* ↑1 [+33 -43])"))
+    );
+    cfg.git_status.show_file_stats = false;
+    assert!(
+        lines(&s, (204, 10), &cfg)
+            .join("\n")
+            .contains("git:(main* ↑1) │")
+    );
+}
+
+#[test]
 fn narrow_metrics_keep_units_and_git_wrap_consumes_the_whole_cluster() {
     let mut s = sample();
     let mut cfg = Settings::default();
@@ -400,7 +432,7 @@ fn narrow_metrics_keep_units_and_git_wrap_consumes_the_whole_cluster() {
             .any(|s| s.content.contains("↑3") && s.style.fg == Some(Color::Rgb(255, 131, 150)))
     );
     let text = lines(&s, (204, 10), &cfg).join("\n");
-    assert!(text.contains("Q* ↑3 !1"));
+    assert!(text.contains("Q* ↑3)"));
     assert!(text.contains("◆◆◆◆◆◆◆◆··"));
 }
 

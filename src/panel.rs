@@ -369,13 +369,8 @@ impl Layout<'_> {
         } else {
             "gitBranch"
         };
-        let counts = [
-            ("!", g.modified),
-            ("+", g.added),
-            ("✘", g.deleted),
-            ("?", g.untracked),
-        ];
-        if opts.show_dirty && counts.iter().any(|(_, n)| n.is_some_and(|v| v > 0)) {
+        let counts = [g.modified, g.added, g.deleted, g.untracked];
+        if opts.show_dirty && counts.into_iter().flatten().any(|n| n > 0) {
             branch.push('*');
         }
         let mut row = self.field("⑂ Git", Span::styled("git:(", style(cfg, "git")));
@@ -395,12 +390,14 @@ impl Layout<'_> {
                 row.push_span(Span::styled(format!(" ↓{n}"), style(cfg, "gitBranch")));
             }
         }
-        if opts.show_file_stats {
-            for (icon, n) in counts {
-                if let Some(n @ 1..) = n {
-                    row.push_span(Span::styled(format!(" {icon}{n}"), style(cfg, "gitBranch")));
-                }
-            }
+        if opts.show_file_stats
+            && let (Some(added), Some(removed)) = (g.insertions, g.deletions)
+            && (added > 0 || removed > 0)
+        {
+            row.push_span(Span::styled(
+                format!(" [+{added} -{removed}]"),
+                style(cfg, "gitBranch"),
+            ));
         }
         row.push_span(Span::styled(")", style(cfg, "git")));
         if opts.show_worktree
@@ -613,7 +610,14 @@ impl Layout<'_> {
         self.usage(s);
         let mut git = self.git(s);
         if tall && git.len() <= 1 {
-            git.push(self.context(s));
+            let context = self.context(s);
+            if let Some(row) = git.first_mut()
+                && s.metrics.git.is_some()
+                && row.width() + 4 + context.width() <= self.width
+            {
+                row.push_span(Span::styled(" │", style(cfg, "label")));
+            }
+            git.push(context);
             self.group(git);
         } else {
             self.group(vec![self.context(s)]);

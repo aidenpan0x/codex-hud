@@ -303,6 +303,49 @@ fn history_limits_rows_to_thread_and_preserves_unrelated_fields() {
 }
 
 #[test]
+fn git_line_counts_compare_the_worktree_to_head() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=HUD",
+                "-c",
+                "user.email=hud@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let collect = || {
+        let mut settings = Settings::default();
+        settings.display.full_panel = false;
+        let mut c = Collector::new(settings, dir.into());
+        c.update(state("A", dir), 0);
+        let job = c.take_jobs(0).pop().unwrap();
+        assert!(c.accept(job.run()));
+        c.latest().unwrap().metrics.git.unwrap()
+    };
+    git(&["init", "-q"]);
+    fs::write(dir.join("old"), "removed\n".repeat(43)).unwrap();
+    git(&["add", "old"]);
+    assert_eq!(collect().insertions, Some(43));
+    git(&["commit", "-qm", "base"]);
+    fs::write(dir.join("new"), "added\n".repeat(34)).unwrap();
+    fs::write(dir.join("binary"), [0, 1, 2]).unwrap();
+    git(&["add", "new", "binary"]);
+    fs::write(dir.join("new"), "added\n".repeat(33)).unwrap();
+    fs::remove_file(dir.join("old")).unwrap();
+    fs::write(dir.join("untracked"), "ignore\n").unwrap();
+    let g = collect();
+    assert_eq!((g.insertions, g.deletions), (Some(33), Some(43)));
+    assert_eq!(g.untracked, Some(1));
+}
+
+#[test]
 fn git_cache_expires_at_three_seconds_and_stalled_git_is_killed() {
     let home = tempdir().unwrap();
     let dir = home.path();

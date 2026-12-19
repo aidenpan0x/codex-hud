@@ -672,7 +672,10 @@ impl Collector {
             jobs.push(Job {
                 scope: self.scope.clone(),
                 token,
-                task: Task::Git(self.git.clone()),
+                task: Task::Git {
+                    path: self.git.clone(),
+                    stats: self.settings.git_status.show_file_stats,
+                },
             });
         }
         if self.settings.display.full_panel
@@ -718,7 +721,7 @@ impl Drop for Collector {
 const GIT_TTL_MS: u64 = 3000;
 
 enum Task {
-    Git(PathBuf),
+    Git { path: PathBuf, stats: bool },
     History(PathBuf),
 }
 enum Data {
@@ -752,7 +755,9 @@ impl Job {
             until: Instant::now() + Duration::from_millis(500),
         };
         let value = match self.task {
-            Task::Git(git) => Data::Git(git_status(&git, &self.scope.cwd, &budget).map(Box::new)),
+            Task::Git { path, stats } => {
+                Data::Git(git_status(&path, &self.scope.cwd, &budget, stats).map(Box::new))
+            }
             Task::History(home) => {
                 Data::History(Box::new(history(&home, &self.scope.thread, &budget)))
             }
@@ -765,24 +770,15 @@ impl Job {
     }
 }
 /// A bounded stream avoids deadlock when a large repository fills a subprocess pipe.
-fn git_status(git: &Path, cwd: &Path, budget: &Budget) -> Option<Git> {
+fn git_output(git: &Path, cwd: &Path, budget: &Budget, args: &[&str]) -> Option<Vec<u8>> {
     if budget.expired() {
         return None;
     }
     let (mut input, output) = UnixStream::pair().ok()?;
     input.set_nonblocking(true).ok()?;
     let mut child = Command::new(git)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--ignore-submodules=all",
-            "--no-renames",
-            "-z",
-        ])
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+        .args(args)
         .current_dir(cwd)
         .process_group(0)
         .env_clear()
@@ -799,7 +795,7 @@ fn git_status(git: &Path, cwd: &Path, budget: &Budget) -> Option<Git> {
     while !budget.expired() {
         match input.read(&mut buf) {
             Ok(0) => match child.try_wait() {
-                Ok(Some(status)) => return status.success().then(|| parse_git(&bytes)).flatten(),
+                Ok(Some(status)) => return status.success().then_some(bytes),
                 Ok(None) => {}
                 Err(_) => break,
             },
@@ -818,6 +814,71 @@ fn git_status(git: &Path, cwd: &Path, budget: &Budget) -> Option<Git> {
     }
     let _ = child.wait();
     None
+}
+
+fn git_status(git: &Path, cwd: &Path, budget: &Budget, stats: bool) -> Option<Git> {
+    let data = git_output(
+        git,
+        cwd,
+        budget,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--ignore-submodules=all",
+            "--no-renames",
+            "-z",
+        ],
+    )?;
+    let mut g = parse_git(&data)?;
+    let tracked = [g.modified, g.added, g.deleted]
+        .into_iter()
+        .flatten()
+        .any(|n| n > 0);
+    if stats && tracked {
+        // Before the first commit only the index has a baseline (the empty tree).
+        let base = if data
+            .split(|b| *b == 0)
+            .any(|r| r == b"# branch.oid (initial)")
+        {
+            "--cached"
+        } else {
+            "HEAD"
+        };
+        let args = [
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--no-renames",
+            base,
+            "--",
+        ];
+        // A slow diff must not discard the branch or its upstream status.
+        if let Some(bytes) = git_output(git, cwd, budget, &args)
+            && let Some((added, removed)) = parse_numstat(&bytes)
+        {
+            g.insertions = Some(added);
+            g.deletions = Some(removed);
+        }
+    }
+    Some(g)
+}
+
+fn parse_numstat(data: &[u8]) -> Option<(u64, u64)> {
+    let (mut added, mut removed) = (0u64, 0u64);
+    for record in data.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let mut fields = record.splitn(3, |b| *b == b'\t');
+        let (plus, minus) = (fields.next()?, fields.next()?);
+        if plus == b"-" && minus == b"-" {
+            continue; // Binary files have no line counts.
+        }
+        added = added.checked_add(std::str::from_utf8(plus).ok()?.parse().ok()?)?;
+        removed = removed.checked_add(std::str::from_utf8(minus).ok()?.parse().ok()?)?;
+    }
+    Some((added, removed))
 }
 
 fn parse_git(data: &[u8]) -> Option<Git> {

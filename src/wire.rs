@@ -142,6 +142,10 @@ pub struct Git {
     pub deleted: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub untracked: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
