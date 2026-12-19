@@ -20,6 +20,8 @@
 - 所有超时用单调时钟。准备 3 秒、READY 1 秒、provider 注册 5 秒、恢复 3 秒、退出交付 1 秒、未确认结果自写入保留至 4 秒。仅在对应事件发生时开始计时。
 - 两个真实兼容性测试未通过时只保留失败证据与旧入口，不以模拟测试替代。以下均为待执行步骤，测试结果均为预期。依赖或环境缺失不能作为失败测试的证据。
 
+- 按规格 §3.2.1，T1 建立按控制连接授权的状态机，T5 定义注册、申请和裁决，T8 无权时禁采集与发送，T11 持锁串行授权，T14 复测实际唯一发送者。
+
 ## Review Focus
 
 1. 参数含空格、引号、换行或非 UTF-8 字节时，直通与放行均保留参数边界（T3、T11）。
@@ -52,7 +54,9 @@
 
 ### Task 1: 真实 Codex 接入探针
 
-**Files:** 新增 `Cargo.toml`、`Cargo.lock`、`.gitignore`、`src/lib.rs`、`src/codex.rs`、`tests/support/mod.rs`、`tests/codex.rs`。
+按已确认的规格 §3.2.1，在 src/ownership.rs 中先测试再实现按会话隔离的授权状态机。真实 PTY 探针的测试管理者和 T11 的正式 supervisor 复用该状态机。保留原始进程统计，逐会话断言实际发送者唯一。另测两个候选竞争及持有者失联。
+
+**Files:** 新增 `src/ownership.rs`、`Cargo.toml`、`Cargo.lock`、`.gitignore`、`src/lib.rs`、`src/codex.rs`、`tests/support/mod.rs`、`tests/codex.rs`。
 
 **Interfaces:**
 - Consumes: 规格 §3.1、§6、§9，隔离的 CLI 配置。
@@ -63,7 +67,8 @@
 
 ```rust
 let c = probe_codex(temp.path()).unwrap();
-assert_eq!(c.hud_instances_per_session, 1);
+assert!(c.hud_instances_per_session >= 1);
+assert_eq!(c.active_senders_per_session, 1);
 assert!(c.register_ms <= 5000 && c.summary_cycle == [true, false, true]);
 assert!(c.hints_visible && c.config_unchanged && c.sockets_isolated);
 ```
@@ -72,8 +77,8 @@ assert!(c.hints_visible && c.config_unchanged && c.sockets_isolated);
 - [ ] **3 · 最小实现**　在 `src/codex.rs` 实现 hud_args 与 decode_status，`tests/support/mod.rs` 提供 probe_codex 和隔离 PTY，`.gitignore` 仅忽略 `/target/`。依据核实的机制仅为本次传入设置，测试探针按原生摘要、空响应、恢复摘要顺序应答，核对屏幕、地址、注册耗时及配置前后摘要。保留脱敏的协议字段与版本说明，不能把内部 JSON 当 MCP。
 - [ ] **4 · 验绿**　`cargo test --test codex -- --ignored --nocapture`，预期 `unique_provider_roundtrip ... ok` 且 0 failed。
 
-- [ ] **兼容证据**　保留三种配置的脱敏差异和版本。无法证明唯一选择、地址隔离或原生恢复时停止后续开发，报告具体失败场景。
-- [ ] **5 · 提交**　`git add -- Cargo.toml Cargo.lock .gitignore src/lib.rs src/codex.rs tests/support/mod.rs tests/codex.rs`，按执行约定检查后运行 `git commit -m "test: verify scoped Codex HUD integration"`。
+- [ ] **兼容证据**　保留三种配置的脱敏差异和版本。无法证明唯一活跃发送者、地址隔离或原生恢复时停止后续开发，报告具体失败场景。
+- [ ] **5 · 提交**　`git add -- Cargo.toml Cargo.lock .gitignore src/lib.rs src/codex.rs src/ownership.rs tests/support/mod.rs tests/codex.rs`，按执行约定检查后运行 `git commit -m "test: verify scoped Codex HUD integration"`。
 
 ### Task 2: 私有 tmux 与退出证据
 
