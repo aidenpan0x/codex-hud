@@ -5,6 +5,10 @@ enum Owner {
     #[default]
     Vacant,
     Held(u64),
+    Switching {
+        previous: u64,
+        successors: HashSet<u64>,
+    },
     Lost,
 }
 
@@ -37,8 +41,53 @@ impl SenderGrant {
         matches!(self.owner, Owner::Held(owner) if owner == connection)
     }
 
+    /// EOF can race the first read of an already registered replacement.
+    /// Freeze the eligible readers so a later registration cannot revive a lost sender.
+    pub(crate) fn begin_switch(&mut self, previous: u64, eligible: impl Fn(u64) -> bool) -> bool {
+        if !self.can_send(previous) {
+            return false;
+        }
+        let successors: HashSet<_> = self
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&id| id > previous && eligible(id))
+            .collect();
+        if successors.is_empty() {
+            return false;
+        }
+        self.candidates.remove(&previous);
+        self.owner = Owner::Switching {
+            previous,
+            successors,
+        };
+        true
+    }
+
+    pub(crate) fn switching(&self) -> bool {
+        matches!(self.owner, Owner::Switching { .. })
+    }
+
+    /// The supervisor verified a new reader from the upper pane.
+    pub(crate) fn handoff(&mut self, connection: u64) -> Option<u64> {
+        let previous = match self.owner {
+            Owner::Held(id) => id,
+            Owner::Switching {
+                previous,
+                ref successors,
+            } if successors.contains(&connection) => previous,
+            _ => return None,
+        };
+        if connection <= previous || !self.candidates.contains(&connection) {
+            return None;
+        }
+        self.candidates.remove(&previous);
+        self.owner = Owner::Held(connection);
+        Some(previous)
+    }
+
     /// True only on owner loss: stop the panel and invalidate all ACKs.
-    /// A different connection must never take over this session.
+    /// No handoff is possible after this final disconnect.
     pub fn disconnect(&mut self, connection: u64) -> bool {
         self.candidates.remove(&connection);
         if !self.can_send(connection) {
@@ -80,6 +129,49 @@ mod tests {
         assert!(!grant.claim(1) && !grant.claim(3));
         grant.register(4);
         assert!(!grant.claim(4));
+    }
+
+    #[test]
+    fn eof_only_leaves_room_for_an_already_registered_successor() {
+        let mut grant = SenderGrant::default();
+        grant.register(1);
+        grant.register(2);
+        assert!(grant.claim(2));
+        assert!(!grant.begin_switch(2, |_| true));
+        grant.register(3);
+        assert!(!grant.begin_switch(2, |_| false));
+        grant.register(4);
+        assert!(grant.begin_switch(2, |id| id == 4));
+        assert!(grant.switching());
+        assert!(!grant.can_send(2));
+        assert!(!grant.claim(4));
+        grant.register(5);
+        assert_eq!(grant.handoff(5), None);
+        assert_eq!(grant.handoff(3), None);
+        assert_eq!(grant.handoff(1), None);
+        assert_eq!(grant.handoff(4), Some(2));
+        assert!(!grant.switching());
+        assert!(grant.can_send(4));
+    }
+
+    #[test]
+    fn handoff_requires_a_new_registered_reader_and_a_live_owner() {
+        let mut grant = SenderGrant::default();
+        for id in 1..=5 {
+            grant.register(id);
+        }
+        assert_eq!(grant.handoff(2), None);
+        assert!(grant.claim(2));
+        assert_eq!(grant.handoff(1), None);
+        assert_eq!(grant.handoff(2), None);
+        assert_eq!(grant.handoff(6), None);
+        assert_eq!(grant.handoff(3), Some(2));
+        assert!(!grant.can_send(2));
+        assert!(!grant.disconnect(2));
+        assert!(grant.can_send(3));
+        assert_eq!(grant.handoff(4), Some(3));
+        assert!(grant.disconnect(4));
+        assert_eq!(grant.handoff(5), None);
     }
 
     #[test]

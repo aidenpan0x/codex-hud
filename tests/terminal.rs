@@ -598,19 +598,69 @@ fn shell_routes_and_preserves_arguments() -> Result<()> {
     Ok(())
 }
 
+// Seed a real turn with a known, nonzero usage snapshot. Only the model
+// endpoint is simulated. The CLI creates and switches the MCP readers.
+fn answer_turn(listener: &std::net::TcpListener, t: &mut Terminal) -> Result<()> {
+    t.send(b"hello");
+    thread::sleep(Duration::from_millis(150));
+    t.send(b"\r");
+    listener.set_nonblocking(true)?;
+    let mut connection = None;
+    wait(
+        || {
+            t.drain();
+            connection = listener.accept().ok();
+            connection.is_some()
+        },
+        "local model request",
+    );
+    let (mut socket, _) = connection.unwrap();
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut reader = BufReader::new(&socket);
+    let mut length = None;
+    for line in reader.by_ref().lines() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<u64>()?);
+        }
+    }
+    let length = length.expect("model request content length");
+    ensure!(std::io::copy(&mut reader.take(length), &mut std::io::sink())? == length);
+    let events = r#"data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}
+
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":80000,"output_tokens":14,"total_tokens":80014}}}
+
+"#;
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{events}"
+    )?;
+    Ok(())
+}
+
 #[test]
-#[ignore = "isolated real Codex CLI with loopback-only provider and no model requests"]
+#[ignore = "isolated real Codex CLI with a loopback-only model fixture"]
 fn native_hints_and_single_sender() -> Result<()> {
     let f = Fixture::new(false)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let config = format!(
         r#"
 model = "gpt-5.4"
+model_context_window = 272000
 model_provider = "local-probe"
 cli_auth_credentials_store = "file"
 check_for_update_on_startup = false
 [model_providers.local-probe]
 name = "Local probe"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "http://{}/v1"
 wire_api = "responses"
 requires_openai_auth = false
 [projects.{:?}]
@@ -618,14 +668,15 @@ trust_level = "trusted"
 [tui]
 screen_reader_detection_done = true
 "#,
+        listener.local_addr()?,
         f.home.path()
     );
     fs::write(f.file(".codex/config.toml"), &config)?;
     fs::write(
         f.file("hud.json"),
-        r#"{"panel":{"height":3},"display":{"showUsage":false}}"#,
+        r#"{"panel":{"height":6},"display":{"showUsage":false}}"#,
     )?;
-    let mut t = f.shell("CODEX_HUD_CONFIG=$HOME/hud.json codex-hud-rs")?;
+    let mut t = f.shell("NO_PROXY=127.0.0.1 CODEX_HUD_CONFIG=$HOME/hud.json codex-hud-rs")?;
     let pid = f.ready(&mut t);
     wait(
         || {
@@ -637,7 +688,7 @@ screen_reader_detection_done = true
         },
         "actual Codex read, ACK suppression and official hints",
     );
-    assert_eq!(f.show("#{pane_height}"), "58");
+    assert_eq!(f.show("#{pane_height}"), "55");
     let mut competitor = Peer::new(&f)?;
     for _ in 0..10 {
         let response = competitor.read();
@@ -648,6 +699,38 @@ screen_reader_detection_done = true
         thread::sleep(Duration::from_millis(40));
     }
     assert!(!f.capture("%1").contains("other-candidate"));
+    // /clear starts a fresh statusline provider while the old one is still
+    // connected. The new thread must appear before the next user message.
+    fn hud_thread(panel: &str) -> Option<&str> {
+        panel.split_once("ⓘ Thread")?.1.split_whitespace().next()
+    }
+    for command in ["/clear", "/clear", "/new"] {
+        answer_turn(&listener, &mut t)?;
+        wait(
+            || {
+                t.drain();
+                f.capture("%1").contains("80014/258400")
+            },
+            "nonzero context before switching threads",
+        );
+        let before = f.capture("%1");
+        let previous = hud_thread(&before).expect("initial thread");
+        t.send(command.as_bytes());
+        thread::sleep(Duration::from_millis(150));
+        t.send(b"\r");
+        wait(
+            || {
+                t.drain();
+                let panel = f.capture("%1");
+                hud_thread(&panel).is_some_and(|id| id != previous)
+                    && panel.contains(" 0% used (—/272000)")
+                    && !f.capture("%0").contains("Context")
+            },
+            "new HUD thread and reset context before another turn",
+        );
+        assert!(competitor.read().contains("Context"));
+        assert!(!f.capture("%1").contains("other-candidate"));
+    }
     f.tmux(&["kill-pane", "-t", "%1"]);
     wait(
         || {

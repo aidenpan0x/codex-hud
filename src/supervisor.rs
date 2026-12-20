@@ -29,6 +29,14 @@ struct Peer {
     identified: bool,
 }
 impl Peer {
+    fn in_upper_session(&self, tmux: &Tmux) -> bool {
+        self.socket
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .is_some_and(|pid| tmux.in_upper_session(pid))
+    }
+
     fn new(socket: UnixStream, role: Role) -> Self {
         Self {
             socket,
@@ -101,7 +109,7 @@ pub async fn replace(socket: &Path) -> Result<()> {
         candidates: BTreeMap::new(),
         grant: SenderGrant::default(),
         next: 0,
-        registration: None,
+        provider_deadline: None,
     };
     session.manage(listener, Some(launcher)).await
 }
@@ -210,7 +218,7 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         candidates: BTreeMap::new(),
         grant: SenderGrant::default(),
         next: 0,
-        registration: Some(released_at + Duration::from_secs(5)),
+        provider_deadline: Some(released_at + Duration::from_secs(5)),
     };
     if online {
         let reservation = session.reserve(&actual)?;
@@ -362,7 +370,8 @@ struct Session {
     candidates: BTreeMap<u64, Peer>,
     grant: SenderGrant,
     next: u64,
-    registration: Option<Instant>,
+    // First registration at startup, or first claim after an overlapping EOF.
+    provider_deadline: Option<Instant>,
 }
 
 async fn candidate_message(peers: &mut BTreeMap<u64, Peer>) -> (u64, Result<Control>) {
@@ -411,7 +420,7 @@ impl Session {
     }
 
     fn finish(&mut self, outcome: Outcome, now: u64) -> Result<i32> {
-        self.registration = None;
+        self.provider_deadline = None;
         self.layout.apply(LayoutEvent::Disable, now);
         let code = match outcome {
             Outcome::Exited(code) => code,
@@ -571,8 +580,8 @@ impl Session {
                     inspect = true;
                     continue
                 }
-                _ = async { sleep_until(self.registration.unwrap()).await }, if self.registration.is_some() => {
-                    self.registration = None;
+                _ = async { sleep_until(self.provider_deadline.unwrap()).await }, if self.provider_deadline.is_some() => {
+                    self.provider_deadline = None;
                     hint_due=Some(Instant::now()+Duration::from_millis(500));
                     LayoutEvent::Disable
                 }
@@ -665,31 +674,78 @@ impl Session {
         }
     }
 
-    // True means global disable, never a transfer to another candidate.
+    // /clear opens a new MCP reader before the previous reader exits. Only
+    // allow a replacement from this pane, using the socket's kernel PID.
+    async fn claim_reader(&mut self, id: u64) -> Result<bool> {
+        if self.layout.disabled() {
+            return Ok(false);
+        }
+        if self.grant.claim(id) {
+            return Ok(true);
+        }
+        if !self.candidates[&id].in_upper_session(&self.tmux) {
+            return Ok(false);
+        }
+        let already_closed = self.grant.switching();
+        let Some(previous) = self.grant.handoff(id) else {
+            return Ok(false);
+        };
+        if already_closed {
+            self.provider_deadline = None;
+            return Ok(true);
+        }
+        let mut old = self.candidates.remove(&previous).ok_or_else(invalid)?;
+        // On control EOF the provider drops its data stream and ACK lease
+        // before closing its end. Don't let a late connect evict the new one.
+        if let Err(e) = old.socket.shutdown().await
+            && e.kind() != ErrorKind::NotConnected
+        {
+            return Err(e);
+        }
+        let mut byte = [0];
+        if timeout(Duration::from_millis(250), old.socket.read(&mut byte)).await?? != 0 {
+            return Err(invalid());
+        }
+        Ok(true)
+    }
+
+    // True means global disable.
     async fn provider(&mut self, id: u64, msg: Result<Control>) -> bool {
+        if self.provider_deadline.is_some_and(|t| Instant::now() >= t) {
+            self.provider_deadline = None;
+            return true;
+        }
         match msg {
             Ok(Control::Register) => {
-                if self
-                    .registration
-                    .take()
-                    .is_some_and(|t| Instant::now() >= t)
-                {
-                    return true;
+                if !self.grant.switching() {
+                    self.provider_deadline = None;
                 }
                 self.grant.register(id);
                 return false;
             }
             Ok(Control::Claim) => {
+                let claim = self.claim_reader(id).await;
                 let socket = &mut self.candidates.get_mut(&id).unwrap().socket;
-                let ok = if !self.layout.disabled() && self.grant.claim(id) {
-                    send(socket, Control::Grant).await.is_ok()
-                        && send(socket, Control::Visibility(self.layout.visible()))
-                            .await
-                            .is_ok()
-                } else {
-                    send(socket, Control::Deny).await.is_ok()
+                let ok = match claim {
+                    Ok(true) => {
+                        send(socket, Control::Grant).await.is_ok()
+                            && send(socket, Control::Visibility(self.layout.visible()))
+                                .await
+                                .is_ok()
+                    }
+                    Ok(false) => send(socket, Control::Deny).await.is_ok(),
+                    Err(_) => false,
                 };
                 if ok {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof && !self.layout.disabled() => {
+                if self.grant.begin_switch(id, |next| {
+                    self.candidates[&next].in_upper_session(&self.tmux)
+                }) {
+                    self.candidates.remove(&id);
+                    self.provider_deadline = Some(Instant::now() + Duration::from_millis(500));
                     return false;
                 }
             }

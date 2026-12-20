@@ -135,6 +135,13 @@ fn run(cmd: &mut Command) -> Result<String> {
 }
 
 impl Tmux {
+    /// tmux makes the upper pane's initial process its Unix session leader.
+    /// Codex execs in place and its stdio providers inherit that session.
+    pub(crate) fn in_upper_session(&self, pid: libc::pid_t) -> bool {
+        // SAFETY: getsid only queries the kernel for the peer's session.
+        pid > 0 && u32::try_from(unsafe { libc::getsid(pid) }) == Ok(self.upper_pid)
+    }
+
     /// Reserve a private upper pane. Real launches use create_with_upper
     /// to supply the session's marker and its waiting helper.
     pub fn create(socket: &Path, size: (u16, u16)) -> Result<Self> {
