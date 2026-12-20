@@ -57,11 +57,16 @@ fn detach(socket: &Path, server: &Tmux, initial: &Targets) -> Result<bool> {
     cmd.args(["attach-session", "-E", "-t", &initial.session]);
     let mut child = pty.slave.spawn_command(cmd)?;
     drop(pty.slave);
+    // macOS can hold the exiting client open until its terminal output drains.
+    let mut reader = pty.master.try_clone_reader()?;
+    let drain = thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
     until(server, |t| t.clients == 1)?;
     let mut writer = pty.master.take_writer()?;
     writer.write_all(b"\x02d")?;
     let after = until(server, |t| t.clients == 0)?;
-    Ok(child.wait()?.success() && !after.dead && initial.upper_pid == after.upper_pid)
+    let status = child.wait()?;
+    let _ = drain.join().unwrap();
+    Ok(status.success() && !after.dead && initial.upper_pid == after.upper_pid)
 }
 
 struct Observed {
