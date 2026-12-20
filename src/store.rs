@@ -84,7 +84,13 @@ fn open_private(path: &Path, writable: bool) -> Result<File> {
     // A snapshot can be replaced between lstat, open and fstat. Recheck
     // both identities on a fresh open. The writable lock must never rotate.
     for _ in 0..3 {
-        let identity = file_identity(&fs::symlink_metadata(path)?)?;
+        let named = fs::symlink_metadata(path)?;
+        // On macOS a concurrent rename can unlink the old snapshot while
+        // lstat itself is running, before we even get to open it.
+        if !writable && named.nlink() == 0 {
+            continue;
+        }
+        let identity = file_identity(&named)?;
         let file = OpenOptions::new()
             .read(true)
             .write(writable)
