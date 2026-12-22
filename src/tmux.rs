@@ -33,6 +33,13 @@ pub struct Targets {
 /// A notification is only a hint. Always return the authoritative snapshot.
 pub type Event = Targets;
 
+pub enum PanelCommand<'a> {
+    Bind(&'a str),
+    Unbind,
+    Resize(&'a str, u16),
+    Release(&'a str),
+}
+
 // Panel ownership is independent of whether the original upper still exists.
 struct Verified {
     upper: Option<Targets>,
@@ -209,7 +216,8 @@ impl Tmux {
         .args([";", "set", "-s", "exit-unattached", "off"])
         .args([";", "set", "-g", "destroy-unattached", "off"])
         .args([";", "set", "-g", "status", "off"])
-        .args([";", "set", "-g", "mouse", "off"])
+        .args([";", "set", "-g", "mouse", "on"])
+        .args([";", "set", "-sF", "@hud_upper", "#{pane_id}"])
         .args([";", "unbind-key", "-a", "-T", "root"])
         .args([";", "unbind-key", "-a", "-T", "prefix"])
         .args([";", "bind-key", "d", "detach-client"])
@@ -217,6 +225,34 @@ impl Tmux {
         .args([";", "bind-key", "]", "paste-buffer", "-p"])
         .args([";", "bind-key", "C-b", "send-prefix"])
         .args([";", "bind-key", "z", "resize-pane", "-Z"]);
+        // Never select the HUD on mouse input. Forward application events only
+        // over the original upper pane, falling back to scrollback in inline mode.
+        for key in [
+            "WheelUpPane",
+            "WheelDownPane",
+            "MouseDown1Pane",
+            "MouseDrag1Pane",
+            "MouseDragEnd1Pane",
+            "MouseUp1Pane",
+            "DoubleClick1Pane",
+            "TripleClick1Pane",
+        ] {
+            cmd.args([
+                ";",
+                "bind-key",
+                "-n",
+                key,
+                "if-shell",
+                "-F",
+                "-t",
+                "=",
+                "#{&&:#{==:#{pane_id},#{@hud_upper}},#{mouse_any_flag}}",
+                "send-keys -M",
+            ]);
+            if key == "WheelUpPane" {
+                cmd.arg("if-shell -F -t = '#{==:#{pane_id},#{@hud_upper}}' 'copy-mode -et ='");
+            }
+        }
         for hook in [
             "pane-died",
             "pane-exited",
@@ -482,17 +518,24 @@ impl Tmux {
     }
 
     pub fn inspect(&self) -> Result<Targets> {
+        self.inspect_upper()?.ok_or_else(invalid)
+    }
+
+    /// None requires a successful census of the verified server.
+    pub(crate) fn inspect_upper(&self) -> Result<Option<Targets>> {
         let Verified {
             upper,
             panel,
             panel_height,
             extra,
         } = self.verify()?;
-        let mut targets = upper.ok_or_else(invalid)?;
+        let Some(mut targets) = upper else {
+            return Ok(None);
+        };
         targets.panel = panel;
         targets.panel_height = panel_height;
         targets.extra = extra;
-        Ok(targets)
+        Ok(Some(targets))
     }
 
     pub(crate) fn registration_hint(&self, target: &Targets) -> Result<()> {
@@ -573,28 +616,27 @@ impl Tmux {
         Ok(pane.into())
     }
 
-    /// Exact adapter operations only. No arbitrary command, target or suffix.
-    pub fn apply(&self, args: &[OsString]) -> Result<()> {
+    /// Revalidate ownership before generating a command for the requested pane.
+    pub fn apply(&self, action: PanelCommand<'_>) -> Result<()> {
         let current = self.verify()?;
-        let words = args
-            .iter()
-            .map(|a| a.to_str().ok_or_else(invalid))
-            .collect::<Result<Vec<_>>>()?;
         let layout = current.upper.as_ref().filter(|t| !current.extra && !t.dead);
-        match words.as_slice() {
-            ["unbind-key", "-n", "F8"] => {}
-            ["kill-pane", "-t", p] if current.panel.as_deref() == Some(*p) => {}
-            ["bind-key", "-n", "F8", "send-keys", "-t", p, "F8"]
-                if layout.is_some() && current.panel.as_deref() == Some(*p) => {}
-            ["resize-pane", "-t", p, "-y", h]
-                if current.panel.as_deref() == Some(*p)
-                    && layout.is_some_and(|t| {
-                        h.parse::<u16>()
-                            .is_ok_and(|n| (1..=t.height.saturating_sub(13)).contains(&n))
-                    }) => {}
+        let owns = |p: &str| current.panel.as_deref() == Some(p);
+        let mut cmd = self.command()?;
+        match action {
+            PanelCommand::Unbind => cmd.args(["unbind-key", "-n", "F8"]),
+            PanelCommand::Release(p) if owns(p) => cmd.args(["kill-pane", "-t", p]),
+            PanelCommand::Bind(p) if owns(p) && layout.is_some() => {
+                cmd.args(["bind-key", "-n", "F8", "send-keys", "-t", p, "F8"])
+            }
+            PanelCommand::Resize(p, h)
+                if owns(p)
+                    && layout.is_some_and(|t| (1..=t.height.saturating_sub(13)).contains(&h)) =>
+            {
+                cmd.args(["resize-pane", "-t", p, "-y", &h.to_string()])
+            }
             _ => return Err(invalid()),
-        }
-        run(self.command()?.args(args))?;
+        };
+        run(&mut cmd)?;
         Ok(())
     }
 
@@ -611,10 +653,10 @@ impl Tmux {
 
     /// True only after removing the last verified target without extra panes.
     pub(crate) fn cleanup_verified(&self) -> Result<bool> {
-        self.apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
+        self.apply(PanelCommand::Unbind)?;
         let verified = self.verify()?;
         if let Some(panel) = verified.panel
-            && let Err(error) = self.apply(&["kill-pane", "-t", &panel].map(Into::into))
+            && let Err(error) = self.apply(PanelCommand::Release(&panel))
             && self.verify()?.panel.is_some()
         {
             return Err(error);

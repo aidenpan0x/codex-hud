@@ -97,28 +97,20 @@ pub struct Window {
 }
 
 pub fn decode_status(line: &[u8]) -> serde_json::Result<Status> {
-    #[derive(Deserialize)]
-    struct Request {
-        jsonrpc: String,
-        method: String,
-        params: Params,
+    let request: serde_json::Value = serde_json::from_slice(line)?;
+    if request["jsonrpc"] != "2.0" || request["method"] != "resources/read" {
+        return Err(serde::de::Error::custom("expected JSON-RPC resource read"));
     }
-    #[derive(Deserialize)]
-    struct Params {
-        uri: String,
-        #[serde(rename = "_meta")]
-        meta: Meta,
-    }
-    #[derive(Deserialize)]
-    struct Meta {
-        #[serde(rename = "com.openai/codex-statusline-state")]
-        status: Status,
-    }
-    let req: Request = serde_json::from_slice(line)?;
-    if req.jsonrpc != "2.0" || req.method != "resources/read" || req.params.uri != URI {
+    status_params(&request["params"])
+}
+
+/// The provider already decoded and validated the JSON-RPC envelope.
+pub(crate) fn status_params(params: &serde_json::Value) -> serde_json::Result<Status> {
+    let status = &params["_meta"]["com.openai/codex-statusline-state"];
+    if params["uri"] != URI || !status.is_object() {
         return Err(serde::de::Error::custom(
             "expected Codex statusline resource read",
         ));
     }
-    Ok(req.params.meta.status)
+    Status::deserialize(status)
 }

@@ -4,6 +4,8 @@
 
 Codex HUD is a Rust launcher for the Codex CLI. It starts a private tmux session with Codex in the upper pane and your model, quotas, Git status and session statistics below. Focus stays in Codex. Press **F8** to cycle through pages.
 
+Scroll over the upper pane to browse the transcript. In fullscreen mode Codex handles the wheel. When the CLI does not request mouse events, scrolling up opens tmux scrollback. Press **q** to leave copy mode. Scrolling over the HUD keeps focus in Codex.
+
 Here are a few sample rows from a wide terminal.
 
 ```text
@@ -14,7 +16,7 @@ Cache hit 96.7% │ Approx RAM ████░░░░░░ 9.1 GB / 24 GB (38
 4 MCP calls │ ○ idle │ perm: on-request │ sandbox: workspace-write │ 2 turns
 Started: 2026-12-21 21:27 │ Last 09s ago
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph
+✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ Skills (2): review, verify │ MCPs (1): codegraph
 ```
 
 By default, **Usage shows quota remaining and Context shows tokens used**. The five-hour and weekly quotas appear separately. A `↻` marks the next reset. A dash (`—`) means the value is unavailable.
@@ -111,6 +113,9 @@ Save this example to `$CODEX_HUD_CONFIG` or merge the fields you want into your 
 | `pathLevels` | Set to 1, 2 or 3 to keep that many trailing path components |
 | `display.showMemoryUsage` | Show estimated system RAM use on macOS in the full panel. Defaults to on |
 | `display.usageValue` | `remaining` shows quota left, `percent` shows quota used |
+| `display.usageCautionThreshold` | Optional percentage used (0–100) for the caution color. Warning at 75% and critical at 90% take precedence |
+| `display.showAgents`, `display.showAgentCount` | Both default to on. Turn either off to hide the subagent count |
+| `display.showCost` | Show the current session cost reported by Codex. Daily and weekly totals are unavailable |
 | `display.contextValue` | Choose `both` (default), `percent`, `tokens` or `remaining` |
 | `display.timeFormat` | `relative` (default) shows a countdown, `absolute` shows the reset time and `both` shows both |
 | `gitStatus.enabled`, `gitStatus.showFileStats` | Control Git queries and the line counts and filenames respectively. Both default to on |

@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use codex_hud_rs::tmux::{Targets, Tmux};
+use codex_hud_rs::tmux::{PanelCommand, Targets, Tmux};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     ffi::OsString,
@@ -27,6 +27,14 @@ fn tmux(socket: &Path, args: &[&str]) -> Result<String> {
 
 fn command(script: &str) -> [OsString; 3] {
     ["/bin/sh".into(), "-c".into(), script.into()]
+}
+
+// tmux 3.7b can return empty output for a direct F8 lookup.
+fn f8_binding(socket: &Path) -> Result<Option<String>> {
+    Ok(tmux(socket, &["list-keys"])?
+        .lines()
+        .find(|line| line.split_whitespace().skip(2).take(2).eq(["root", "F8"]))
+        .map(str::to_owned))
 }
 
 fn until(server: &Tmux, ready: impl Fn(&Targets) -> bool) -> Result<Targets> {
@@ -82,7 +90,7 @@ struct Observed {
 fn private_server_preserves_exit() -> Result<()> {
     // Use a subprocess so the isolated home cannot affect another test thread.
     if std::env::var_os("HUD_TMUX_FIXTURE").is_none() {
-        let home = tempfile::tempdir_in("/tmp")?;
+        let home = tempfile::tempdir_in("/private/tmp")?;
         let status = Command::new(std::env::current_exe()?)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
@@ -155,7 +163,12 @@ fn probe() -> Result<Observed> {
             .status()?
             .success()
     );
-    let original = tmux(&reference, &["list-keys", "-T", "root", "F8"])?;
+    let original = f8_binding(&reference)?;
+    assert!(
+        original
+            .as_ref()
+            .is_some_and(|binding| binding.contains("conflict"))
+    );
     let socket = root.join("a");
     let _guard = Fixture(socket.clone());
     let mut a = Tmux::create_with_upper(
@@ -191,13 +204,13 @@ fn probe() -> Result<Observed> {
         ("-s", "exit-unattached"),
         ("-g", "destroy-unattached"),
         ("-g", "status"),
-        ("-g", "mouse"),
     ] {
         assert_eq!(
             tmux(&socket, &["show-options", scope, "-v", option])?,
             "off"
         );
     }
+    assert_eq!(tmux(&socket, &["show-options", "-g", "-v", "mouse"])?, "on");
     let detached_alive = detach(&socket, &a, &initial)?;
     let reserved = root.join("reserved");
     let _reserved_guard = Fixture(reserved.clone());
@@ -229,11 +242,8 @@ fn probe() -> Result<Observed> {
         )?,
         "off"
     );
-    a.apply(&["bind-key", "-n", "F8", "send-keys", "-t", &panel, "F8"].map(OsString::from))?;
-    assert!(
-        a.apply(&["kill-pane", "-t", &initial.upper].map(OsString::from))
-            .is_err()
-    );
+    a.apply(PanelCommand::Bind(&panel))?;
+    assert!(a.apply(PanelCommand::Release(&initial.upper)).is_err());
     let extra = tmux(
         &socket,
         &[
@@ -292,11 +302,7 @@ fn probe() -> Result<Observed> {
     )?;
     assert!(!panes.contains(&panel));
     assert!(panes.contains(&format!("{} 1", initial.upper)));
-    assert!(
-        tmux(&socket, &["list-keys", "-T", "root", "F8"])
-            .unwrap_or_default()
-            .is_empty()
-    );
+    assert!(f8_binding(&socket)?.is_none());
     let starts = fs::read_to_string("starts")?;
     assert_eq!(starts.trim(), initial.upper_pid.to_string());
     eprintln!("starts={starts:?}, cleaned panel={panel}, retained={panes:?}");
@@ -304,7 +310,7 @@ fn probe() -> Result<Observed> {
         exit_codes: codes,
         upper_retained,
         detached_alive,
-        default_unchanged: tmux(&reference, &["list-keys", "-T", "root", "F8"])? == original
+        default_unchanged: f8_binding(&reference)? == original
             && tmux(&reference, &["show-options", "-gv", "mouse"])? == "on",
         extra_pane_alive: panes.lines().any(|p| p == format!("{extra} 0")),
     };
@@ -323,8 +329,8 @@ fn removed_upper_releases_only_panel() -> Result<()> {
     )?;
     let initial = server.inspect()?;
     let panel = server.split_panel(5, &command("exec /bin/sleep 6"))?;
-    server.apply(&["bind-key", "-n", "F8", "send-keys", "-t", &panel, "F8"].map(OsString::from))?;
-    assert!(tmux(&socket, &["list-keys", "-T", "root", "F8"])?.contains(&panel));
+    server.apply(PanelCommand::Bind(&panel))?;
+    assert!(f8_binding(&socket)?.is_some_and(|binding| binding.contains(&panel)));
     let extra = tmux(
         &socket,
         &[
@@ -338,6 +344,10 @@ fn removed_upper_releases_only_panel() -> Result<()> {
             "5",
         ],
     )?;
+    // Pane creation can finish before the shell writes its startup marker.
+    until(&server, |_| {
+        fs::metadata("lost-starts").is_ok_and(|m| m.len() > 0)
+    })?;
     let starts = fs::read_to_string("lost-starts")?;
     assert_eq!(starts.trim(), initial.upper_pid.to_string());
     tmux(&socket, &["kill-pane", "-t", &initial.upper])?;
@@ -359,11 +369,7 @@ fn removed_upper_releases_only_panel() -> Result<()> {
     );
     assert_eq!(survivors, format!("{extra} 0"));
     cleanup?;
-    assert!(
-        tmux(&socket, &["list-keys", "-T", "root", "F8"])
-            .unwrap_or_default()
-            .is_empty()
-    );
+    assert!(f8_binding(&socket)?.is_none());
     assert!(server.inspect().is_err());
     Ok(())
 }

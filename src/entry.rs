@@ -4,7 +4,10 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Error, ErrorKind, IsTerminal, Result, Write},
-    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    os::unix::{
+        fs::MetadataExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -264,8 +267,7 @@ pub fn route(i: &Invocation) -> Route {
     Route::Hud
 }
 
-/// Also used for pre-release fallback when HUD preparation fails.
-pub fn direct(i: &Invocation) -> Result<i32> {
+fn direct_command(i: &Invocation) -> Result<Command> {
     if management(i).is_some() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -279,10 +281,19 @@ pub fn direct(i: &Invocation) -> Result<i32> {
             "Codex HUD requires tmux. Install with brew install tmux"
         );
     }
-    let status = Command::new(cli)
-        .args(&i.args)
-        .current_dir(&i.cwd)
-        .status()?;
+    let mut cmd = Command::new(cli);
+    cmd.args(&i.args).current_dir(&i.cwd);
+    Ok(cmd)
+}
+
+/// Replace the standalone launcher so PID-targeted signals reach Codex.
+pub fn exec_direct(i: &Invocation) -> Result<i32> {
+    Err(direct_command(i)?.exec())
+}
+
+/// Embedded callers must retain their own process.
+pub fn direct(i: &Invocation) -> Result<i32> {
+    let status = direct_command(i)?.status()?;
     Ok(status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))

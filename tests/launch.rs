@@ -319,6 +319,10 @@ if [ "$4" = list-panes ] && [ -f fail-first ]; then
     mv fail-first injected
     exit 1
 fi
+if [ "$4" = list-panes ] && [ -f fail-live ]; then
+    echo failed >> live-errors
+    exit 1
+fi
 if [ "$4" = split-window ] && [ -f late-ready ]; then
     "$REAL_TMUX" "$@" || exit 1
     touch injected
@@ -375,6 +379,49 @@ async fn lost_creation_reply_cancels_only_the_original_waiter() {
             until(|| unsafe { libc::kill(pid, 0) } != 0).await;
         }
     }
+}
+
+#[tokio::test]
+async fn failed_live_inspection_leaves_session_recoverable() {
+    let f = delayed_tmux("hold");
+    let (store, mut launcher) = f.live().await;
+    let pid = store.load().unwrap().upper_pid;
+    let fault = f.0.path().join("fail-live");
+    fs::write(&fault, "").unwrap();
+    assert!(
+        Command::new("tmux")
+            .args(["-N", "-S"])
+            .arg(store.tmux())
+            .args(["wait-for", "-S", "hud"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    until(|| {
+        fs::read_to_string(f.0.path().join("live-errors")).is_ok_and(|s| s.lines().count() >= 2)
+    })
+    .await;
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(2), launcher.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    fs::remove_file(fault).unwrap();
+    assert_eq!(store.result().unwrap(), None);
+    assert_eq!(store.load().unwrap().state, State::Released);
+    assert_eq!(store.load().unwrap().upper_pid, pid);
+    assert!(
+        Command::new("tmux")
+            .args(["-N", "-S"])
+            .arg(store.tmux())
+            .args(["kill-server"])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[tokio::test]

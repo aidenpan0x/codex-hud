@@ -51,6 +51,8 @@ pub struct Display {
     pub usage_bar_enabled: bool,
     pub show_reset_label: bool,
     pub usage_pace: bool,
+    #[serde(default)]
+    pub usage_caution_threshold: Option<u8>,
     #[serde(default = "enabled")]
     pub show_memory_usage: bool,
     pub show_prompt_cache: bool,
@@ -232,13 +234,18 @@ impl Settings {
                 usage_bar_enabled: d["usageBarEnabled"].as_bool().unwrap_or(true),
                 show_reset_label: d["showResetLabel"].as_bool().unwrap_or(true),
                 usage_pace: d["usagePace"].as_bool().unwrap_or(true),
+                usage_caution_threshold: d["usageCautionThreshold"]
+                    .as_u64()
+                    .filter(|&v| v <= 100)
+                    .map(|v| v as u8),
                 show_memory_usage: d["showMemoryUsage"].as_bool().unwrap_or(true),
                 show_prompt_cache: d["showPromptCache"].as_bool().unwrap_or(true),
                 show_cache_hit_rate: d["showCacheHitRate"].as_bool().unwrap_or(true),
                 show_tools: d["showTools"].as_bool().unwrap_or(true),
                 show_skills: d["showSkills"].as_bool().unwrap_or(true),
                 show_mcp: d["showMcp"].as_bool().unwrap_or(true),
-                show_agents: d["showAgents"].as_bool().unwrap_or(true),
+                show_agents: d["showAgents"].as_bool().unwrap_or(true)
+                    && d["showAgentCount"].as_bool().unwrap_or(true),
                 show_todos: d["showTodos"].as_bool().unwrap_or(true),
                 show_duration: d["showDuration"].as_bool().unwrap_or(true),
                 show_speed: d["showSpeed"].as_bool().unwrap_or(true),
@@ -493,23 +500,38 @@ impl Metrics {
             .find(|p| p.limit_id.as_deref() == Some("codex"))
             .or_else(|| if let [p] = &limits[..] { Some(p) } else { None });
         let window = |minutes| {
-            let Some(p) = pool else { return (None, None) };
+            let Some(p) = pool else {
+                return (None, None, None);
+            };
             let w = [p.primary_limit.as_ref(), p.secondary_limit.as_ref()]
                 .into_iter()
                 .flatten()
                 .find(|w| {
                     w.window_minutes == Some(minutes) && w.used_percent.is_some_and(|v| v >= 0.0)
                 });
-            let left = w
-                .and_then(|w| w.used_percent)
-                .map(|v| 100 - v.min(100.0).round() as u8);
+            let used = w.and_then(|w| w.used_percent).map(|v| v.min(100.0));
+            let left = used.map(|v| 100 - v.round() as u8);
             let reset = w
                 .and_then(|w| w.resets_at)
                 .and_then(|v| u64::try_from(v).ok());
-            (left, reset)
+            // Preserve fractional usage for pace without changing the integer bars.
+            (
+                left,
+                reset,
+                used.filter(|v| v.fract() != 0.0)
+                    .map(|v| (v * 100.0).round() as u16),
+            )
         };
-        (self.usage_5h_left_pct, self.usage_5h_reset_at) = window(300);
-        (self.usage_week_left_pct, self.usage_week_reset_at) = window(10080);
+        (
+            self.usage_5h_left_pct,
+            self.usage_5h_reset_at,
+            self.usage_5h_used_bps,
+        ) = window(300);
+        (
+            self.usage_week_left_pct,
+            self.usage_week_reset_at,
+            self.usage_week_used_bps,
+        ) = window(10080);
     }
 }
 
@@ -849,6 +871,7 @@ fn git_status(git: &Path, cwd: &Path, budget: &Budget, stats: bool) -> Option<Gi
             "status",
             "--porcelain=v2",
             "--branch",
+            "--untracked-files=normal",
             "--ignore-submodules=all",
             "--no-renames",
             "-z",
@@ -1085,8 +1108,10 @@ fn activity(
             CASE item_type WHEN 'mcpToolCall' THEN json_extract(item_json,'$.server')
                            WHEN 'skillInvocation' THEN json_extract(item_json,'$.name')
                            ELSE CASE json_extract(item_json,'$.status')
-                               WHEN 'completed' THEN 'completed' WHEN 'inProgress' THEN 'inProgress'
+                               WHEN 'completed' THEN 'completed' WHEN 'success' THEN 'completed'
+                               WHEN 'inProgress' THEN 'inProgress'
                                WHEN 'failed' THEN 'failed' WHEN 'declined' THEN 'failed'
+                               WHEN 'error' THEN 'failed'
                                ELSE 'unknown' END END AS detail,
             count(*)
          FROM thread_items WHERE thread_id=?1 AND (

@@ -97,14 +97,28 @@ pub async fn start(i: Invocation) -> Result<Launch> {
 
 /// Explicit runtime directory and helper binary for isolated deployments.
 pub async fn start_with(i: Invocation, root: &Path, helper: &Path) -> Result<Launch> {
+    start_using(i, root, helper, entry::direct).await
+}
+
+/// The CLI owns its process even when preparation falls back to direct mode.
+pub async fn start_cli(i: Invocation, root: &Path) -> Result<Launch> {
+    start_using(i, root, &env::current_exe()?, entry::exec_direct).await
+}
+
+async fn start_using(
+    i: Invocation,
+    root: &Path,
+    helper: &Path,
+    direct: fn(&Invocation) -> Result<i32>,
+) -> Result<Launch> {
     match entry::route(&i) {
-        Route::Direct => return entry::direct(&i).map(Launch::Direct),
+        Route::Direct => return direct(&i).map(Launch::Direct),
         Route::Hud => (),
         _ => return Err(ErrorKind::InvalidInput.into()),
     }
     let started = Instant::now();
     let Ok(store) = Store::create(root) else {
-        return entry::direct(&i).map(Launch::Direct);
+        return direct(&i).map(Launch::Direct);
     };
     let Ok(Ok(mut control)) =
         tokio::time::timeout_at(started + PREPARE, prepare(&i, &store, helper)).await
@@ -114,7 +128,7 @@ pub async fn start_with(i: Invocation, root: &Path, helper: &Path) -> Result<Lau
         if let Ok(owner) = store.claim() {
             discard(&owner, false);
         }
-        return entry::direct(&i).map(Launch::Direct);
+        return direct(&i).map(Launch::Direct);
     };
     // From this point a partial write or a lost reply can never run direct.
     let id = store.id().to_owned();

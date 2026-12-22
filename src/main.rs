@@ -106,7 +106,7 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
     )?;
     let route = entry::route(&invocation);
     if route == Route::Direct || (route == Route::Hud && !terminal_supported().await) {
-        return entry::direct(&invocation);
+        return entry::exec_direct(&invocation);
     }
     let root = absolute("CODEX_HUD_RUNTIME_DIR")?.unwrap_or_else(runtime_root);
     match route {
@@ -126,7 +126,7 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
             let id = invocation.args[1].to_str().ok_or(ErrorKind::InvalidInput)?;
             session::attach_with(&root, id).await
         }
-        Route::Hud => match launch::start_with(invocation, &root, &env::current_exe()?).await? {
+        Route::Hud => match launch::start_cli(invocation, &root).await? {
             Launch::Direct(code) => Ok(code),
             Launch::Unknown { id } => retry(&id, "launch unconfirmed"),
             Launch::Released { id, control } => {

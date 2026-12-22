@@ -62,6 +62,11 @@ pub struct Metrics {
     pub usage_5h_left_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_week_left_pct: Option<u8>,
+    /// Fractional usage in basis points, only sent when whole percentages lose precision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_5h_used_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_week_used_bps: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_hit_pct: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,6 +368,10 @@ impl Frame {
                     || !m.safe_labels()
                     || !safe_field(&snapshot.collected_at)
                     || percentages.into_iter().flatten().any(|p| p > 100)
+                    || [m.usage_5h_used_bps, m.usage_week_used_bps]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p > 10_000)
                 {
                     return Err(invalid());
                 }

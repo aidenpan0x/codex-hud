@@ -231,10 +231,20 @@ fn screen(term: &Terminal<TestBackend>) -> String {
 }
 
 async fn panel_text(width: u16, before: usize, change: bool, idle: u64, after: usize) -> String {
+    panel_at(width, 1, before, change, idle, after).await
+}
+async fn panel_at(
+    width: u16,
+    height: u16,
+    before: usize,
+    change: bool,
+    idle: u64,
+    after: usize,
+) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data");
     let (control, mut boss) = UnixStream::pair().unwrap();
-    let mut term = Terminal::new(TestBackend::new(width, 1)).unwrap();
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     let cfg = Settings::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let events = stream::poll_fn(|cx| rx.poll_recv(cx));
@@ -287,6 +297,75 @@ async fn panel_text(width: u16, before: usize, change: bool, idle: u64, after: u
 }
 
 #[tokio::test(start_paused = true)]
+async fn idle_stamp_does_not_hide_weekly_usage() {
+    let text = panel_at(70, 3, 0, false, 15, 0).await;
+    assert!(text.contains("81% left"), "{text}");
+    let stamp = panel_at(70, 3, 0, false, 15, 2).await;
+    assert!(stamp.contains("Updated 05:00:00 UTC"), "{stamp}");
+}
+
+#[tokio::test]
+async fn reset_countdown_updates_without_new_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let (control, mut boss) = UnixStream::pair().unwrap();
+    let mut term = Terminal::new(TestBackend::new(204, 10)).unwrap();
+    let run = run_panel_io(
+        control,
+        path.clone(),
+        Settings::default(),
+        &mut term,
+        stream::pending(),
+    );
+    let drive = async move {
+        let _ = read(&mut boss).await;
+        let mut peer = UnixStream::connect(path).await.unwrap();
+        let mut s = sample();
+        s.metrics.usage_5h_reset_at =
+            Some(time::OffsetDateTime::now_utc().unix_timestamp() as u64 + 1);
+        send(&mut peer, s).await;
+        assert!(matches!(read(&mut peer).await, Frame::Ack(_)));
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+    };
+    let (result, _) = tokio::join!(run, drive);
+    result.unwrap();
+    assert!(screen(&term).contains("↻ 00s"), "{}", screen(&term));
+}
+
+#[test]
+fn pace_rounds_the_difference_and_caution_uses_configured_threshold() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = Settings::load(std::path::Path::new("local.example.json")).unwrap();
+    cfg.colors.insert("usageCaution".into(), "#abcdef".into());
+    let reset = time::OffsetDateTime::now_utc().unix_timestamp() + 8856;
+    let status = serde_json::from_value(serde_json::json!({"account":{"rate_limits":[
+        {"primary_limit":{"used_percent":50.6,"window_minutes":300,"resets_at":reset}}
+    ]}}))
+    .unwrap();
+    let s = Collector::new(cfg.clone(), home.path().into()).update(status, 0);
+    let rows = pages(&s, (204, 10), &cfg);
+    assert!(
+        rows.iter()
+            .flatten()
+            .any(|row| row.to_string().contains("+0% pace"))
+    );
+    assert!(
+        rows.iter().flatten().flat_map(|r| &r.spans).any(
+            |sp| sp.content.starts_with("5h") && sp.style.fg == Some(Color::Rgb(171, 205, 239))
+        )
+    );
+}
+
+#[test]
+fn tokens_mode_falls_back_to_known_percentage() {
+    let mut s = sample();
+    s.metrics.session = None;
+    let mut cfg = Settings::default();
+    cfg.display.context_value = "tokens".into();
+    assert!(lines(&s, (120, 5), &cfg).join("\n").contains("3% used"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn idle_single_row_keeps_metrics_readable_across_f8() {
     let n = pages(&sample(), (24, 1), &Settings::default()).len();
     for (steps, value) in [
@@ -314,8 +393,14 @@ async fn graphemes_fit_and_ack_after_draw() {
     ] {
         let text = panel_text(80, n + extra, change, idle, 0).await;
         let expected = if change || extra == 0 { 1 } else { 2 };
-        assert!(text.contains(&format!("{expected}/{n}")), "{text}");
-        assert_eq!(text.contains("05:00:00"), idle == 15, "{text}");
+        let total = n + usize::from(idle == 15);
+        assert!(text.contains(&format!("{expected}/{total}")), "{text}");
+        if idle == 15 {
+            // The long path has its own page, so time must not displace any metrics.
+            assert!(text.contains("3%"), "{text}");
+            let stamp = panel_text(80, 0, false, idle, n).await;
+            assert!(stamp.contains("05:00:00"), "{stamp}");
+        }
         if expected == 1 {
             assert!(text.contains("测👩‍💻e\u{301}"), "{text}");
         }
@@ -697,7 +782,7 @@ fn expanded_layout_matches_project_meters_and_activity_order() {
     assert_eq!(rows[6], "─".repeat(185));
     assert_eq!(
         rows[7],
-        "✓ run_command ×7 │ ✗ edit_file ×2 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph"
+        "✓ run_command ×7 │ ✗ edit_file ×2 │ Skills (2): review, verify │ MCPs (1): codegraph"
     );
     for height in [9, 15] {
         let expanded = lines(&s, (185, height), &cfg);

@@ -232,6 +232,30 @@ fn worker(mode: &str) {
 }
 
 #[test]
+fn direct_cli_replaces_launcher_for_pid_targeted_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("codex");
+    fs::write(&cli, "#!/bin/sh\necho $$\n").unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_codex-hud-rs"))
+        .args(["exec", "demo"])
+        .env_clear()
+        .env("PATH", dir.path())
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        pid.to_string()
+    );
+}
+
+#[test]
 fn direct_preserves_opaque_args_cwd_streams_and_exit() {
     if let Ok(mode) = env::var("HUD_TEST_WORKER") {
         worker(&mode);

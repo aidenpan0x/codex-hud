@@ -1,5 +1,6 @@
 //! Ratatui lower pane. Only a successfully displayed snapshot gets an ACK.
 use crate::{
+    format::{context_text, count, number, percent, tokens},
     metrics::{Display, Settings},
     wire::{Channel, Control, Decoder, Frame, History, Role, Session, Snapshot},
 };
@@ -41,26 +42,6 @@ fn style(cfg: &Settings, key: &str) -> Style {
         _ => value.parse().unwrap_or(Color::Reset),
     };
     Style::default().fg(color)
-}
-
-fn number<T: ToString>(n: Option<T>) -> String {
-    n.map(|v| v.to_string()).unwrap_or_else(|| "—".into())
-}
-
-fn percent(n: Option<u8>, unit: &str) -> String {
-    number(n.map(|n| format!("{n}% {unit}")))
-}
-
-fn count(n: u64, unit: &str) -> String {
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
-}
-
-fn tokens(n: Option<u64>) -> String {
-    number(n.map(|n| match n {
-        0..1000 => n.to_string(),
-        1000..1_000_000 => format!("{}k", (n + 500) / 1000),
-        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
-    }))
 }
 
 fn duration(s: u64) -> String {
@@ -273,13 +254,20 @@ impl Layout<'_> {
         }
         let pair = |bars: bool, pace: bool| {
             let mut items = vec![];
-            for (name, left, reset, window) in [
-                ("5h", m.usage_5h_left_pct, m.usage_5h_reset_at, 18000u64),
+            for (name, left, reset, window, used_bps) in [
+                (
+                    "5h",
+                    m.usage_5h_left_pct,
+                    m.usage_5h_reset_at,
+                    18000u64,
+                    m.usage_5h_used_bps,
+                ),
                 (
                     "Weekly",
                     m.usage_week_left_pct,
                     m.usage_week_reset_at,
                     604800,
+                    m.usage_week_used_bps,
                 ),
             ] {
                 let used = left.map(|p| 100u8.saturating_sub(p));
@@ -291,6 +279,9 @@ impl Layout<'_> {
                 let key = match used {
                     Some(90..) => "critical",
                     Some(75..) => "usageWarning",
+                    Some(p) if d.usage_caution_threshold.is_some_and(|at| p >= at) => {
+                        "usageCaution"
+                    }
                     _ => "usage",
                 };
                 let mut value = format!("{name} {}", percent(p, unit));
@@ -324,8 +315,9 @@ impl Layout<'_> {
                         && d.usage_pace
                         && let Some(p) = used
                     {
-                        let expected = 100 * (window.saturating_sub(remain)) / window;
-                        let pace = format!(" {:+}% pace", i64::from(p) - expected as i64);
+                        let consumed = used_bps.map_or(f64::from(p), |v| f64::from(v) / 100.);
+                        let expected = 100. * window.saturating_sub(remain) as f64 / window as f64;
+                        let pace = format!(" {:+}% pace", (consumed - expected).round() as i64);
                         if suffix.width() + pace.width() <= available {
                             suffix += &pace;
                         }
@@ -381,23 +373,8 @@ impl Layout<'_> {
     fn context(&self, s: &Snapshot) -> Row {
         let d = &self.cfg.display;
         let m = &s.metrics;
-        let session = m.session.as_deref();
         let used = m.context_used_pct;
-        let current = session.and_then(|v| v.context_tokens);
-        let window = session.and_then(|v| v.context_window);
-        let value = match d.context_value.as_str() {
-            "remaining" => percent(used.map(|p| 100u8.saturating_sub(p)), "left"),
-            "percent" => percent(used, "used"),
-            "tokens" => format!("{}/{} tokens", number(current), number(window)),
-            _ if current.is_none() && window.is_none() => percent(used, "used"),
-            _ if self.width < 21 => percent(used, "used"),
-            _ => format!(
-                "{} ({}/{})",
-                number(used.map(|p| format!("{p}%"))),
-                tokens(current),
-                tokens(window)
-            ),
-        };
+        let value = context_text(m, d, Some(self.width));
         let bar = self.bar(used, 10);
         let value = if d.show_context_bar && bar.width() + value.width() + 8 <= self.width {
             bar + &value
@@ -739,8 +716,8 @@ impl Layout<'_> {
         if d.show_tools {
             for result in &h.tool_results {
                 let (icon, color) = match result.status.as_str() {
-                    "completed" | "success" => ("✓ ", "usage"),
-                    "failed" | "declined" | "error" => ("✗ ", "critical"),
+                    "completed" => ("✓ ", "usage"),
+                    "failed" => ("✗ ", "critical"),
                     "inProgress" => ("◐ ", "warning"),
                     _ => ("", "label"),
                 };
@@ -774,7 +751,7 @@ impl Layout<'_> {
                 continue;
             }
             if !names.is_empty() {
-                let title = format!("✓ {label} ({}):", names.len());
+                let title = format!("{label} ({}):", names.len());
                 let summary = format!("{title} {}", names.join(", "));
                 if summary.width() <= self.width {
                     self.append(&mut tools, " │ ", summary);
@@ -836,9 +813,6 @@ pub fn pages(snapshot: &Snapshot, size: (u16, u16), settings: &Settings) -> Vec<
 fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bool) -> Vec<Page> {
     let (width, height) = (usize::from(size.0.max(1)), usize::from(size.1.max(1)));
     let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
-    // The full UTC stamp and pager need 30 columns. When they would take
-    // more than half the pane, keep the metrics intact and page the time.
-    let separate = idle && width < 60;
     let build = |width| {
         Layout {
             cfg: settings,
@@ -856,7 +830,8 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
     } else {
         0
     };
-    if rows.len() + usize::from(separate) > height && reserve > 0 {
+    let paged = rows.len() > height;
+    if paged && reserve > 0 {
         rows = build(width - reserve);
     }
     let mut stamp = None;
@@ -867,16 +842,28 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
             .map(|(_, time)| time)
             .unwrap_or(&snapshot.collected_at);
         let at = at.split('.').next().unwrap_or(at).trim_end_matches('Z');
-        if separate {
+        // If any page would lose data, put the timestamp in its own row.
+        let full = format!("Updated {at} UTC");
+        let available = if paged { width - reserve } else { width };
+        if width < 60
+            || rows.chunks(height).any(|chunk| {
+                chunk
+                    .last()
+                    .is_some_and(|last| last.width() + 1 + full.width() > available)
+            })
+        {
+            if !paged && rows.len() == height && reserve > 0 {
+                rows = build(width - reserve);
+            }
             let space = width - reserve;
             let label = match space {
-                20.. => format!("Updated {at} UTC"),
-                14.. => format!("◷ {at} UTC"),
+                _ if full.width() <= space => full,
+                _ if at.width() + 6 <= space => format!("◷ {at} UTC"),
                 _ => fit(at, space, false),
             };
             rows.push(Line::from(Span::styled(label, style(settings, "warning"))));
         } else {
-            stamp = Some(format!("Updated {at} UTC"));
+            stamp = Some(full);
         }
     }
     let total = rows.len().div_ceil(height);
@@ -892,10 +879,8 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
             let space = if show { width - badge.len() - 1 } else { width };
             let last = page.last_mut().unwrap();
             if let Some(stamp) = &stamp {
-                let stamp = fit(stamp, space - 2, true);
-                clip(last, space - stamp.width() - 1);
-                last.push_span(" ".repeat(space - stamp.width() - last.width()));
-                last.push_span(Span::styled(stamp, style(settings, "warning")));
+                last.push_span(" ".repeat(space.saturating_sub(stamp.width() + last.width())));
+                last.push_span(Span::styled(stamp.clone(), style(settings, "warning")));
             }
             if show {
                 clip(last, space);
@@ -969,10 +954,28 @@ struct Panel {
     current: Option<Snapshot>,
     page: usize,
     idle_at: Option<Instant>,
+    tick_at: Option<Instant>,
     screen: Screen,
 }
 
 impl Panel {
+    fn ticking(s: &Snapshot, d: &Display) -> bool {
+        let m = &s.metrics;
+        let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
+        (d.show_usage
+            && (d.time_format != "absolute" || d.usage_pace)
+            && [m.usage_5h_reset_at, m.usage_week_reset_at]
+                .into_iter()
+                .flatten()
+                .any(|at| at > now))
+            || (d.full_panel
+                && m.history.as_ref().is_some_and(|h| {
+                    (d.show_duration && h.started_at.is_some())
+                        || (d.show_last_response_at && h.finished_at.is_some())
+                        || (d.show_speed && h.active_since.is_some())
+                }))
+    }
+
     fn redraw<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -990,6 +993,8 @@ impl Panel {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut all = paginate(s, (area.width, area.height), cfg, self.idle_at.is_none());
+        self.tick_at =
+            Self::ticking(s, &cfg.display).then(|| Instant::now() + Duration::from_secs(1));
         self.page = self.page.min(all.len() - 1);
         if next {
             self.page = (self.page + 1) % all.len();
@@ -1027,8 +1032,8 @@ async fn serve<B: Backend>(
     let mut commands = [0; 256];
     let mut buf = [0; 4096];
     loop {
-        let idle = async {
-            if let Some(at) = panel.idle_at {
+        let timer = async {
+            if let Some(at) = panel.idle_at.into_iter().chain(panel.tick_at).min() {
                 sleep_until(at).await
             } else {
                 pending().await
@@ -1088,8 +1093,10 @@ async fn serve<B: Backend>(
                 None => return Err(io::ErrorKind::UnexpectedEof.into()),
                 _ => {}
             },
-            _ = idle => {
-                panel.idle_at = None;
+            _ = timer => {
+                if panel.idle_at.is_some_and(|at| at <= Instant::now()) {
+                    panel.idle_at = None;
+                }
                 panel.redraw(terminal, cfg, false)?;
             }
         }

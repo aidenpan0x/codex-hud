@@ -5,7 +5,7 @@ use crate::{
     metrics::Settings,
     ownership::SenderGrant,
     store::{Owner, State, Store},
-    tmux::{Targets, Tmux},
+    tmux::{PanelCommand, Targets, Tmux},
     wire::{Channel, Control, Decoder, Role},
 };
 use std::{
@@ -437,9 +437,13 @@ impl Session {
         let start = Instant::now();
         let actual = match self.monitor(control, takeover).await {
             Ok(dead) => Some(dead),
-            Err(e) => match self.tmux.inspect() {
-                Ok(t) if !t.dead => return Err(e),
-                t => t.ok(),
+            Err(e) => match self.tmux.inspect_upper() {
+                Ok(Some(t)) if t.dead => Some(t),
+                Ok(None) => None,
+                Err(_) if self.tmux.gone() => None,
+                // A failed inspection is not an exit. Drop the lock and let
+                // the launcher recover without publishing a spurious result.
+                _ => return Err(e),
             },
         };
         let outcome = actual
@@ -531,8 +535,7 @@ impl Session {
             // its completed attach for a subsequent voluntary detach.
             let expired = self.tmux.expire_ticket()?;
             self.awaiting_resume = !expired && t.clients > 0;
-            self.tmux
-                .apply(&["unbind-key", "-n", "F8"].map(Into::into))?;
+            self.tmux.apply(PanelCommand::Unbind)?;
             self.forget_launcher();
             if !t.dead {
                 // No panel PID was persisted. Treat any remaining pane as foreign.
@@ -740,14 +743,16 @@ impl Session {
                     return false;
                 }
             }
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof && !self.layout.disabled() => {
-                if self.grant.begin_switch(id, |next| {
-                    self.candidates[&next].in_upper_session(&self.tmux)
-                }) {
-                    self.candidates.remove(&id);
-                    self.provider_deadline = Some(Instant::now() + Duration::from_millis(500));
-                    return false;
-                }
+            Err(e)
+                if e.kind() == ErrorKind::UnexpectedEof
+                    && !self.layout.disabled()
+                    && self.grant.begin_switch(id, |next| {
+                        self.candidates[&next].in_upper_session(&self.tmux)
+                    }) =>
+            {
+                self.candidates.remove(&id);
+                self.provider_deadline = Some(Instant::now() + Duration::from_millis(500));
+                return false;
             }
             _ => (),
         }
@@ -778,13 +783,11 @@ impl Session {
                     // data authority and recheck targets before removing a pane.
                     self.layout.apply(LayoutEvent::Disable, now);
                     self.candidates.clear();
-                    let _ = self.tmux.apply(&["unbind-key", "-n", "F8"].map(Into::into));
+                    let _ = self.tmux.apply(PanelCommand::Unbind);
                     if let Some(panel) = self.panel.take()
                         && self.tmux.inspect()?.panel.as_ref() == Some(&panel.pane)
                     {
-                        let _ = self
-                            .tmux
-                            .apply(&["kill-pane", "-t", &panel.pane].map(Into::into));
+                        let _ = self.tmux.apply(PanelCommand::Release(&panel.pane));
                     }
                     refresh = true;
                     break;
@@ -805,21 +808,8 @@ impl Session {
     async fn execute(&mut self, action: Action) -> Result<bool> {
         let mut refresh = false;
         match action {
-            Action::Bind(id) => self.tmux.apply(
-                &[
-                    "bind-key",
-                    "-n",
-                    "F8",
-                    "send-keys",
-                    "-t",
-                    self.pane(id)?,
-                    "F8",
-                ]
-                .map(Into::into),
-            )?,
-            Action::Unbind => self
-                .tmux
-                .apply(&["unbind-key", "-n", "F8"].map(Into::into))?,
+            Action::Bind(id) => self.tmux.apply(PanelCommand::Bind(self.pane(id)?))?,
+            Action::Unbind => self.tmux.apply(PanelCommand::Unbind)?,
             Action::Visibility(show) => {
                 if let Some((&id, p)) = self
                     .candidates
@@ -835,16 +825,13 @@ impl Session {
                 }
             }
             Action::Resize(id, h) => {
-                self.tmux.apply(
-                    &["resize-pane", "-t", self.pane(id)?, "-y", &h.to_string()].map(Into::into),
-                )?;
+                self.tmux.apply(PanelCommand::Resize(self.pane(id)?, h))?;
                 refresh = true;
             }
             Action::Release(id) => {
                 let pane = self.pane(id)?.to_owned();
                 if self.tmux.inspect()?.panel.as_ref() == Some(&pane) {
-                    self.tmux
-                        .apply(&["kill-pane", "-t", &pane].map(Into::into))?;
+                    self.tmux.apply(PanelCommand::Release(&pane))?;
                 }
                 self.panel = None;
                 refresh = true;

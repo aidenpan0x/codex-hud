@@ -20,6 +20,8 @@ if '--no-daemon' not in sys.argv:
     print('direct')
     sys.exit(42)
 tty.setraw(0)
+if os.path.exists("mouse"):
+    print('\033[?1003h\033[?1006h', end='')
 print('\033[?2004h' + ''.join('scroll-%d\r\n'%i for i in range(500)), flush=True)
 with open('input', 'wb', buffering=0) as f:
     while True:
@@ -330,6 +332,37 @@ fn filtered_peer_uses_launcher_home() -> Result<()> {
 }
 
 #[test]
+#[ignore = "isolated zsh and private tmux server"]
+fn wheel_reaches_codex_only_and_keeps_focus() -> Result<()> {
+    let f = Fixture::new(true)?;
+    fs::write(f.file("mouse"), "")?;
+    let mut t = f.shell("codex-hud-rs")?;
+    let pid = f.ready(&mut t);
+    wait(
+        || {
+            t.drain();
+            f.file("input").exists()
+        },
+        "raw input",
+    );
+    assert_eq!(f.show("#{mouse}"), "1");
+    t.send(b"\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<64;10;62M!");
+    wait(
+        || {
+            t.drain();
+            fs::read(f.file("input")).is_ok_and(|v| v.ends_with(b"!"))
+        },
+        "wheel test",
+    );
+    assert_eq!(fs::read(f.file("input"))?, b"\x1b[<64;10;5M\x1b[<65;10;5M!");
+    f.verify(&pid);
+    t.send(b"\x03");
+    assert_eq!(t.finish().0, 42);
+    f.cleaned();
+    Ok(())
+}
+
+#[test]
 #[ignore = "isolated zsh and private tmux servers"]
 fn terminal_contract() -> Result<()> {
     let a = Fixture::new(true)?;
@@ -418,6 +451,16 @@ fn terminal_contract() -> Result<()> {
     );
     first.send(b"q");
     wait(|| a.show("#{pane_in_mode}") == "0", "leave copy mode");
+    first.send(b"\x1b[<64;10;5M");
+    wait(
+        || a.show("#{pane_in_mode}") == "1",
+        "inline wheel scrollback",
+    );
+    first.send(b"q");
+    wait(
+        || a.show("#{pane_in_mode}") == "0",
+        "leave wheel scrollback",
+    );
     let paste = "\x1b[200~中文👩‍💻e\u{301}\nsecond\x1b[201~".as_bytes();
     first.send(paste);
     wait(
@@ -698,6 +741,9 @@ screen_reader_detection_done = true
         "actual Codex read, ACK suppression and official hints",
     );
     assert_eq!(f.show("#{pane_height}"), "55");
+    if f.show("#{alternate_on}") == "1" {
+        assert_eq!(f.show("#{mouse_any_flag}"), "1", "Codex mouse tracking");
+    }
     let mut competitor = Peer::new(&f)?;
     for _ in 0..10 {
         let response = competitor.read();

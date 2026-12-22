@@ -1,7 +1,8 @@
 //! Stdio MCP candidate. The supervisor alone grants access to the panel.
 use crate::{
-    codex::{Status, URI, decode_status},
+    codex::{Status, URI, status_params},
     delivery::{Delivery, Health},
+    format::{context_text, percent},
     metrics::{Collector, Settings},
     wire::{Channel, Control, Decoder, Frame, Metrics, Role, Snapshot},
 };
@@ -54,36 +55,7 @@ fn native(status: Status, settings: &Settings) -> Value {
         .flatten()
         .cloned()
         .collect();
-    let pct = |p: Option<u8>, left: bool| {
-        p.map_or_else(
-            || "—".into(),
-            |p| {
-                if left {
-                    format!("{p}% left")
-                } else {
-                    format!("{p}% used")
-                }
-            },
-        )
-    };
-    let left = d.context_value == "remaining";
-    let mut context = pct(
-        m.context_used_pct.map(|p| if left { 100 - p } else { p }),
-        left,
-    );
-    if let Some(n) = session.context_tokens {
-        let size = session
-            .context_window
-            .map(|size| format!("/{size}"))
-            .unwrap_or_default();
-        let tokens = format!("{n}{size} tokens");
-        if d.context_value == "tokens" || m.context_used_pct.is_none() {
-            context = tokens;
-        } else if d.context_value == "both" {
-            context.push_str(&format!(" {tokens}"));
-        }
-    }
-    parts.push(format!("Context {context}"));
+    parts.push(format!("Context {}", context_text(&m, d, None)));
     if d.show_usage {
         for (name, value) in [
             ("5h", m.usage_5h_left_pct),
@@ -92,7 +64,10 @@ fn native(status: Status, settings: &Settings) -> Value {
             let left = d.usage_value == "remaining";
             parts.push(format!(
                 "{name} {}",
-                pct(value.map(|p| if left { p } else { 100 - p }), left)
+                percent(
+                    value.map(|p| if left { p } else { 100 - p }),
+                    if left { "left" } else { "used" }
+                )
             ));
         }
     }
@@ -131,10 +106,7 @@ fn reply(line: &[u8], mut read: impl FnMut(Status) -> Value) -> Option<Value> {
             json!({"content":[{"type":"text","text":format!("Status line resource: {URI}")}]})
         }
         "resources/read" => {
-            if !req["params"]["_meta"]["com.openai/codex-statusline-state"].is_object() {
-                return error(id, -32602, "Invalid parameters");
-            }
-            let Ok(status) = decode_status(line) else {
+            let Ok(status) = status_params(&req["params"]) else {
                 return error(id, -32602, "Invalid parameters");
             };
             json!({"contents":[{"uri":URI,"mimeType":"application/json","text":read(status).to_string()}]})

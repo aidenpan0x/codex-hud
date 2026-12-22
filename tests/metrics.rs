@@ -111,6 +111,18 @@ fn weekly_only_and_valid_cache_without_cost() {
 }
 
 #[test]
+fn show_agent_count_can_hide_the_count() {
+    let home = tempdir().unwrap();
+    let path = home.path().join("local.json");
+    fs::write(
+        &path,
+        r#"{"display":{"showAgents":true,"showAgentCount":false}}"#,
+    )
+    .unwrap();
+    assert!(!Settings::load(&path).unwrap().display.show_agents);
+}
+
+#[test]
 fn settings_are_read_only_and_jobs_obey_switches() {
     let home = tempdir().unwrap();
     let path = home.path().join("local.json");
@@ -330,6 +342,15 @@ fn collect_git(dir: &Path) -> Git {
     let job = c.take_jobs(0).pop().unwrap();
     assert!(c.accept(job.run()));
     *c.latest().unwrap().metrics.git.unwrap()
+}
+
+#[test]
+fn local_status_preferences_cannot_hide_untracked_changes() {
+    let dir = tempdir().unwrap();
+    run_git(dir.path(), &["init", "-q"]);
+    run_git(dir.path(), &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(dir.path().join("new"), "new").unwrap();
+    assert_eq!(collect_git(dir.path()).untracked, Some(1));
 }
 
 #[test]
@@ -555,8 +576,8 @@ fn activity_only_exports_selected_metadata_for_this_thread() {
            CREATE TABLE thread_items(thread_id,item_type,item_json);
            INSERT INTO thread_items VALUES
            ('A','commandExecution','{"status":"completed","command":"SECRET_CANARY"}'),
-           ('A','commandExecution','{"status":"completed","aggregatedOutput":"SECRET_CANARY"}'),
-           ('A','commandExecution','{"status":"failed"}'),
+           ('A','commandExecution','{"status":"success","aggregatedOutput":"SECRET_CANARY"}'),
+           ('A','commandExecution','{"status":"error"}'),
            ('A','fileChange','{"status":"inProgress"}'),
            ('A','skillInvocation','{"name":"review"}'),
            ('A','mcpToolCall','{"server":"codegraph","arguments":"SECRET_CANARY"}'),
@@ -586,6 +607,7 @@ fn activity_only_exports_selected_metadata_for_this_thread() {
             assert_eq!(h.tool_results.len(), 3);
             assert_eq!(h.tool_results[0].count, 2);
             assert_eq!(h.tool_results[0].status, "completed");
+            assert!(h.tool_results.iter().any(|r| r.status == "failed"));
             assert!(
                 h.tool_results
                     .iter()

@@ -4,6 +4,8 @@
 
 Codex HUD 是用 Rust 编写的 Codex CLI 启动器。它创建独立的 tmux 会话，上窗格运行 Codex，下窗格显示模型、额度、Git 状态和会话统计。输入焦点留在 Codex，按 **F8** 可循环翻页。
 
+在上窗格滚动鼠标可浏览对话。全屏模式下由 Codex 处理滚轮。CLI 未请求鼠标事件时，向上滚动会进入 tmux 历史浏览模式，按 **q** 退出。在底栏滚动不会改变输入焦点。
+
 以下是宽屏下的部分示例数据。
 
 ```text
@@ -14,7 +16,7 @@ Cache hit 96.7% │ Approx RAM ████░░░░░░ 9.1 GB / 24 GB (38
 4 MCP calls │ ○ idle │ perm: on-request │ sandbox: workspace-write │ 2 turns
 Started: 2026-12-21 21:27 │ Last 09s ago
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph
+✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ Skills (2): review, verify │ MCPs (1): codegraph
 ```
 
 默认情况下，**Usage 显示剩余额度，Context 显示已用上下文**。5 小时额度与周额度分别显示。重置时间前会出现 `↻`，缺失的数据用 `—` 表示。
@@ -111,6 +113,9 @@ mkdir -p "$HOME/.config/codex-hud"
 | `pathLevels` | 设为 1 到 3 时只显示路径末尾相应层数 |
 | `display.showMemoryUsage` | 在 macOS 完整面板显示系统内存估算值，默认开启 |
 | `display.usageValue` | `remaining` 显示剩余比例，`percent` 显示已用比例 |
+| `display.usageCautionThreshold` | 可选的已用额度提醒阈值（0–100）。75% 警告色和 90% 严重警告色优先 |
+| `display.showAgents`、`display.showAgentCount` | 默认均开启。关闭任一项可隐藏子代理数量 |
+| `display.showCost` | 显示 Codex 提供的当前会话费用，暂不提供日、周合计 |
 | `display.contextValue` | 支持 `both`（默认）、`percent`、`tokens`、`remaining` |
 | `display.timeFormat` | `relative`（默认）显示重置倒计时，`absolute` 显示重置时间，`both` 同时显示两者 |
 | `gitStatus.enabled`、`gitStatus.showFileStats` | 分别控制 Git 查询和增删行数及文件名，默认均开启 |
