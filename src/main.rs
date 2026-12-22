@@ -78,8 +78,11 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
                 Some("__wait") => return launch::wait_and_exec(socket).map(|_| 0),
                 Some("__panel") => {
                     let control = UnixStream::connect(socket).await?;
-                    panel::run_panel(control, socket.with_file_name("data"), frozen(socket)?.0)
-                        .await?;
+                    let mut cfg = frozen(socket)?.0;
+                    if socket.file_name().is_none_or(|name| name != "p1") {
+                        cfg.startup_directory = None;
+                    }
+                    panel::run_panel(control, socket.with_file_name("data"), cfg).await?;
                     return Ok(0);
                 }
                 Some("provider") => {
@@ -109,6 +112,26 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
         return entry::exec_direct(&invocation);
     }
     let root = absolute("CODEX_HUD_RUNTIME_DIR")?.unwrap_or_else(runtime_root);
+    let auto = route == Route::Hud
+        && entry == Entry::Auto
+        && invocation.args.is_empty()
+        && settings().is_ok_and(|cfg| cfg.auto_attach);
+    let guard = if route == Route::Here || auto {
+        if route == Route::Here
+            && (invocation.tty != [true; 3]
+                || invocation.inside_tmux
+                || invocation.size.1 < 16
+                || !terminal_supported().await)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        match session::select_project(&root, auto).await? {
+            session::ProjectAction::Done(code) => return Ok(code),
+            session::ProjectAction::Launch(lock) => lock,
+        }
+    } else {
+        None
+    };
     match route {
         Route::Sessions => {
             for item in session::list(&root)? {
@@ -122,23 +145,28 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
             }
             Ok(0)
         }
+        Route::Here => unreachable!(),
         Route::Attach => {
             let id = invocation.args[1].to_str().ok_or(ErrorKind::InvalidInput)?;
             session::attach_with(&root, id).await
         }
-        Route::Hud => match launch::start_cli(invocation, &root).await? {
-            Launch::Direct(code) => Ok(code),
-            Launch::Unknown { id } => retry(&id, "launch unconfirmed"),
-            Launch::Released { id, control } => {
-                let Ok(store) = Store::open(&root, &id) else {
-                    return retry(&id, "session unavailable");
-                };
-                match session::join(&store, control).await {
-                    Ok(code) => Ok(code),
-                    Err(_) => retry(&id, "attach failed"),
+        Route::Hud => {
+            let launched = launch::start_cli(invocation, &root).await?;
+            drop(guard);
+            match launched {
+                Launch::Direct(code) => Ok(code),
+                Launch::Unknown { id } => retry(&id, "launch unconfirmed"),
+                Launch::Released { id, control } => {
+                    let Ok(store) = Store::open(&root, &id) else {
+                        return retry(&id, "session unavailable");
+                    };
+                    match session::join(&store, control).await {
+                        Ok(code) => Ok(code),
+                        Err(_) => retry(&id, "attach failed"),
+                    }
                 }
             }
-        },
+        }
         Route::Reject => Err(ErrorKind::InvalidInput.into()),
         Route::Direct => unreachable!(),
     }

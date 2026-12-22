@@ -61,7 +61,7 @@ async fn duplicate_release_and_registration_timeout_preserve_the_upper() {
     );
     launcher.write_all(&frame(Control::Release)).await.unwrap();
     expect(&mut launcher, Control::Released).await;
-    sleep(Duration::from_millis(4500)).await;
+    sleep(Duration::from_millis(14500)).await;
     assert!(store.load().unwrap().panel.is_some());
     until(|| store.load().unwrap().panel.is_none()).await;
     let mut late = UnixStream::connect(store.control()).await.unwrap();
@@ -491,4 +491,44 @@ async fn late_release_before_end() {
 #[tokio::test]
 async fn partial_release_before_end() {
     delayed_handoff("partial-reply").await;
+}
+
+#[tokio::test]
+async fn late_registration_after_soft_deadline_keeps_panel_and_upper() {
+    let f = Fixture::new("hold");
+    let (store, _launcher) = f.live().await;
+    let before = store.load().unwrap();
+    sleep(Duration::from_secs(6)).await;
+    let mut provider = UnixStream::connect(store.control()).await.unwrap();
+    provider
+        .write_all(&[frame(Control::Register), frame(Control::Claim)].concat())
+        .await
+        .unwrap();
+    expect(&mut provider, Control::Grant).await;
+    assert_eq!(store.load().unwrap().panel, before.panel);
+    assert_eq!(f.calls(), [before.upper_pid]);
+    fs::remove_file(f.0.path().join("hold")).unwrap();
+    finished(&store).await;
+}
+
+#[tokio::test]
+async fn project_record_is_private_and_bound_to_the_live_upper() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("hold");
+    let (store, mut launcher) = f.live().await;
+    let path = store.dir().join("project.json");
+    let data = fs::read(&path).expect("missing project identity");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(meta["id"], store.id());
+    assert_eq!(meta["upper_pid"], store.load().unwrap().upper_pid);
+    assert_eq!(meta["version"], 1);
+    assert!(!String::from_utf8(data).unwrap().contains("injected"));
+    fs::remove_file(f.0.path().join("hold")).unwrap();
+    expect(&mut launcher, Control::End(0)).await;
+    launcher.write_all(&frame(Control::Receipt)).await.unwrap();
+    finished(&store).await;
 }

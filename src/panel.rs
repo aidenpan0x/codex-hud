@@ -952,6 +952,7 @@ impl Screen {
 #[derive(Default)]
 struct Panel {
     current: Option<Snapshot>,
+    slow_registration: bool,
     page: usize,
     idle_at: Option<Instant>,
     tick_at: Option<Instant>,
@@ -982,9 +983,6 @@ impl Panel {
         cfg: &Settings,
         next: bool,
     ) -> io::Result<()> {
-        let Some(s) = &self.current else {
-            return Ok(());
-        };
         terminal
             .autoresize()
             .map_err(|_| io::Error::other("panel resize failed"))?;
@@ -992,6 +990,40 @@ impl Panel {
         if area.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let Some(s) = &self.current else {
+            let message = if self.slow_registration {
+                "状态服务启动较慢，正在等待数据…"
+            } else if self.tick_at.is_some() {
+                "正在启动 Codex…"
+            } else {
+                "等待 Codex 状态…"
+            };
+            let hint = Span::styled(message, style(cfg, "label"));
+            let mut row = Row::from(Span::styled("Codex HUD", style(cfg, "model")));
+            if area.height == 1 {
+                row.push_span("  ·  ");
+                row.push_span(hint.clone());
+            }
+            if let Some(dir) = cfg
+                .startup_directory
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .and_then(|s| cfg.directory_label(s))
+            {
+                let remaining = (area.width as usize).saturating_sub(row.width() + 5);
+                if remaining > 0 {
+                    row.push_span(Span::styled(
+                        format!("  ·  {}", fit(&dir, remaining, true)),
+                        style(cfg, "project"),
+                    ));
+                }
+            }
+            let hint = Row::from(hint);
+            return self
+                .screen
+                .update(terminal, area, vec![row, hint])
+                .map_err(|_| io::Error::other("startup draw failed"));
+        };
         let mut all = paginate(s, (area.width, area.height), cfg, self.idle_at.is_none());
         self.tick_at =
             Self::ticking(s, &cfg.display).then(|| Instant::now() + Duration::from_secs(1));
@@ -1026,7 +1058,11 @@ async fn serve<B: Backend>(
     )
     .await?;
     let mut supervisor = Decoder::new(Channel::Control, Role::Supervisor);
-    let mut panel = Panel::default();
+    let mut panel = Panel {
+        tick_at: Some(Instant::now() + Duration::from_secs(3)),
+        ..Panel::default()
+    };
+    panel.redraw(terminal, cfg, false)?;
     let mut socket: Option<UnixStream> = None;
     let mut provider = Decoder::new(Channel::Data, Role::Provider);
     let mut commands = [0; 256];
@@ -1046,6 +1082,12 @@ async fn serve<B: Backend>(
                 for msg in supervisor.push(&commands[..n])? {
                     match msg {
                         Frame::Control { message: Control::End(_) } => return Ok(()),
+                        Frame::Control { message: Control::SlowRegistration } => {
+                            if panel.current.is_none() {
+                                panel.slow_registration = true;
+                                panel.redraw(terminal, cfg, false)?;
+                            }
+                        }
                         // Visibility is enforced by the supervisor and authorized provider.
                         Frame::Control { message: Control::Visibility(_) } => {},
                         _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -1094,6 +1136,7 @@ async fn serve<B: Backend>(
                 _ => {}
             },
             _ = timer => {
+                panel.tick_at = None;
                 if panel.idle_at.is_some_and(|at| at <= Instant::now()) {
                     panel.idle_at = None;
                 }

@@ -36,10 +36,17 @@ pub struct Settings {
     /// None means the full path or automatic height, respectively.
     pub path_levels: Option<usize>,
     pub panel_height: Option<u16>,
+    #[serde(default)]
+    pub auto_attach: bool,
+    /// Private launch directory used to verify the active workspace.
+    #[serde(default)]
+    pub startup_directory: Option<PathBuf>,
 }
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Display {
     pub full_panel: bool,
+    #[serde(default = "enabled")]
+    pub show_native_fallback: bool,
     pub show_model: bool,
     pub show_project: bool,
     pub show_effort_level: bool,
@@ -124,6 +131,20 @@ fn choice(v: &Value, allowed: &[&str]) -> String {
         .into()
 }
 impl Settings {
+    pub(crate) fn directory_label(&self, cwd: &str) -> Option<String> {
+        if !self.display.show_project {
+            return None;
+        }
+        match self.path_levels {
+            None => label(cwd),
+            Some(n) => {
+                let mut parts: Vec<_> = Path::new(cwd).iter().rev().take(n).collect();
+                parts.reverse();
+                label(&parts.into_iter().collect::<PathBuf>().to_string_lossy())
+            }
+        }
+    }
+
     pub fn load(path: &Path) -> io::Result<Self> {
         match read_local(path, 65536) {
             Ok(data) => serde_json::from_slice(&data)
@@ -217,12 +238,15 @@ impl Settings {
                 .as_u64()
                 .filter(|n| (1..=3).contains(n))
                 .map(|n| n as usize),
+            startup_directory: None,
+            auto_attach: root["sessions"]["autoAttach"].as_bool().unwrap_or(false),
             panel_height: root["panel"]["height"]
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|n| *n > 0),
             display: Display {
                 full_panel: d["fullPanel"].as_bool().unwrap_or(true),
+                show_native_fallback: d["nativeStatusline"] != "off",
                 show_model: d["showModel"].as_bool().unwrap_or(true),
                 show_project: d["showProject"].as_bool().unwrap_or(true),
                 show_effort_level: d["showEffortLevel"].as_bool().unwrap_or(true),
@@ -447,14 +471,7 @@ impl Metrics {
             if d.show_project
                 && let Some(cwd) = t.workspace.as_ref().and_then(|w| w.cwd.as_deref())
             {
-                session.project = match settings.path_levels {
-                    None => label(cwd),
-                    Some(n) => {
-                        let mut parts: Vec<_> = Path::new(cwd).iter().rev().take(n).collect();
-                        parts.reverse();
-                        label(&parts.into_iter().collect::<PathBuf>().to_string_lossy())
-                    }
-                };
+                session.project = settings.directory_label(cwd);
             }
         }
         let usage = thread.and_then(|t| t.usage);
@@ -577,8 +594,8 @@ impl Slot {
 }
 
 // Keep only file metadata. Distinct identities can share a truncated display label.
-#[derive(PartialEq)]
-struct AuthVersion {
+#[derive(PartialEq, serde::Serialize, Deserialize)]
+pub(crate) struct AuthVersion {
     device: u64,
     inode: u64,
     ctime: i64,
@@ -587,14 +604,22 @@ struct AuthVersion {
 }
 impl AuthVersion {
     fn read(home: &Path) -> Option<Self> {
-        let m = home.join("auth.json").metadata().ok()?;
-        Some(Self {
+        Self::try_read(home).ok().flatten()
+    }
+
+    pub(crate) fn try_read(home: &Path) -> io::Result<Option<Self>> {
+        let m = match home.join("auth.json").metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Self {
             device: m.dev(),
             inode: m.ino(),
             ctime: m.ctime(),
             nanos: m.ctime_nsec(),
             size: m.size(),
-        })
+        }))
     }
 }
 

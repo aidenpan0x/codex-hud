@@ -23,6 +23,7 @@ pub enum Route {
     Direct,
     Hud,
     Sessions,
+    Here,
     Attach,
     Reject,
 }
@@ -240,6 +241,8 @@ fn candidate(i: &Invocation) -> bool {
 fn management(i: &Invocation) -> Option<Route> {
     if i.entry == Entry::Explicit {
         match i.args.as_slice() {
+            [name] if name == "here" => return Some(Route::Here),
+            [name, ..] if name == "here" => return Some(Route::Reject),
             [name] if name == "sessions" => return Some(Route::Sessions),
             [name, id] if name == "attach" && !id.is_empty() => return Some(Route::Attach),
             [name, ..] if name == "sessions" || name == "attach" => return Some(Route::Reject),

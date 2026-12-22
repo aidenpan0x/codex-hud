@@ -46,6 +46,9 @@ pub async fn run_provider(
 // Only use fields from this request. No disk access or authority required.
 // A JSON null resource removes the HUD, leaving Codex's own hints intact.
 fn native(status: Status, settings: &Settings) -> Value {
+    if !settings.display.show_native_fallback {
+        return Value::Null;
+    }
     let mut m = Metrics::default();
     m.refresh(status, settings);
     let d = &settings.display;
@@ -314,8 +317,7 @@ fn scope(s: &Status) -> (Option<&str>, Option<&str>) {
     )
 }
 
-// Register has already primed the small control socket. At most two more
-// short messages follow. On any failed or partial write, close the control
+// Only notify on transitions. On any failed or partial write, close the control
 // connection so the supervisor revokes the grant.
 fn notify(stream: &UnixStream, message: Control) -> bool {
     let bytes = Frame::Control { message }.encode().unwrap();
@@ -443,6 +445,7 @@ where
 {
     let start = Instant::now();
     let mut peer = Candidate::default();
+    let mut reported = 0;
     let registration = Frame::Control {
         message: Control::Register,
     }
@@ -460,6 +463,22 @@ where
     let mut response = Vec::new();
     let mut remaining: &[u8] = &[];
     loop {
+        // Only the granted reader can confirm a workspace. Keep reporting scope
+        // changes while detached, independently of snapshot visibility.
+        if peer.auth == Authority::Granted
+            && reported != peer.generation
+            && let Some(launch) = &settings.startup_directory
+            && let Some(status) = &peer.latest
+        {
+            let (thread, cwd) = scope(status);
+            let matches = thread.is_some_and(|s| !s.is_empty())
+                && cwd.is_some_and(|s| std::path::Path::new(s) == launch);
+            if !notify(control.as_ref().unwrap(), Control::Workspace(matches)) {
+                control = None;
+                peer.disable();
+            }
+            reported = peer.generation;
+        }
         if peer.auth == Authority::Granted
             && peer.visible == Some(true)
             && peer.active.is_none()

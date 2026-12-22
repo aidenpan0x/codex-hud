@@ -228,6 +228,35 @@ async fn blocked_writer_cannot_delay_stdio_or_renew_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn native_statusline_off_keeps_panel_updates_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local.json");
+    std::fs::write(&path, r#"{"display":{"nativeStatusline":"off"}}"#).unwrap();
+    let settings = Settings::load(&path).unwrap();
+    // The provider receives the supervisor's serialized settings.
+    let frozen = serde_json::to_vec(&settings).unwrap();
+    let mut p = Peer::with_settings(2048, serde_json::from_slice(&frozen).unwrap()).await;
+    assert!(!p.read("a", "/a").await);
+    p.expect(Control::Claim).await;
+    p.control(Control::Grant).await;
+    p.control(Control::Visibility(true)).await;
+    let mut panel = p.socket().await;
+    let first = snapshot(&mut panel).await;
+    assert_eq!(first.thread, "a");
+    ack(&mut panel, first.key).await;
+    assert!(!p.read("a", "/a").await);
+    assert!(!p.read("b", "/b").await);
+    let mut next = p.socket().await;
+    assert_eq!(snapshot(&mut next).await.thread, "b");
+    p.control(Control::Visibility(false)).await;
+    assert!(!p.read("b", "/b").await);
+    drop(p.control.take());
+    settle().await;
+    assert!(!p.read("b", "/b").await);
+    p.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn visibility_reconnect_and_scope_changes_discard_old_ack() {
     let mut p = Peer::start(2048).await;
     let mut panel = p.grant().await;

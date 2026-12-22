@@ -445,6 +445,10 @@ async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
         let mut peer = UnixStream::connect(path).await.unwrap();
         let mut s = sample();
         let mut screen = vt100::Parser::new(10, 160, 0);
+        screen.process(&output.0.take());
+        let startup = screen.screen().contents();
+        assert!(startup.contains("Codex HUD"), "{startup:?}");
+        assert!(!startup.contains("0%"));
         for seq in 1..=3 {
             s.key.seq = seq;
             s.collected_at = format!("2026-12-19T05:00:0{seq}Z");
@@ -457,7 +461,10 @@ async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
             screen.process(&bytes);
             let data = String::from_utf8(bytes).unwrap();
             match seq {
-                1 => assert!(screen.screen().contents().contains("Cache hit 88%")),
+                1 => {
+                    assert!(screen.screen().contents().contains("Cache hit 88%"));
+                    assert!(!screen.screen().contents().contains("Codex HUD"));
+                }
                 2 => assert!(data.is_empty(), "{data:?}"),
                 _ => {
                     assert!(screen.screen().contents().contains("Cache hit 89%"));
@@ -481,17 +488,23 @@ async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
 
 #[tokio::test]
 async fn failed_draw_has_no_ack() {
-    struct Broken;
+    // Let the local startup frame succeed, then fail the first real snapshot.
+    let fail = std::rc::Rc::new(std::cell::Cell::new(false));
+    struct Broken(std::rc::Rc<std::cell::Cell<bool>>);
     impl io::Write for Broken {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::BrokenPipe.into())
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.get() {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(bytes.len())
+            }
         }
         fn flush(&mut self) -> io::Result<()> {
-            Err(io::ErrorKind::BrokenPipe.into())
+            Ok(())
         }
     }
     let mut term = Terminal::with_options(
-        CrosstermBackend::new(Broken),
+        CrosstermBackend::new(Broken(fail.clone())),
         TerminalOptions {
             viewport: Viewport::Fixed(Rect::new(0, 0, 80, 3)),
         },
@@ -514,6 +527,7 @@ async fn failed_draw_has_no_ack() {
                 message: Control::Ready
             }
         );
+        fail.set(true);
         let mut peer = UnixStream::connect(&path).await.unwrap();
         send(&mut peer, sample()).await;
         assert_eq!(
@@ -839,5 +853,45 @@ fn expanded_layout_matches_project_meters_and_activity_order() {
         "Workspace ·",
     ] {
         assert!(!text.contains(hidden), "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_in_one_row_preserves_privacy_and_shows_late_registration() {
+    for show in [false, true] {
+        let mut term = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (control, mut boss) = UnixStream::pair().unwrap();
+        let mut cfg = Settings::default();
+        cfg.display.show_project = show;
+        cfg.path_levels = Some(1);
+        cfg.startup_directory = Some("/not-for-display/项目\x1b[31m".into());
+        let run = run_panel_io(
+            control,
+            dir.path().join("data"),
+            cfg,
+            &mut term,
+            stream::pending(),
+        );
+        let driver = async move {
+            assert_eq!(
+                read(&mut boss).await,
+                Frame::Control {
+                    message: Control::Ready
+                }
+            );
+            tokio::time::advance(Duration::from_secs(4)).await;
+            for message in [Control::SlowRegistration, Control::End(0)] {
+                boss.write_all(&Frame::Control { message }.encode().unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(run, driver);
+        result.unwrap();
+        let text = screen(&term);
+        assert!(text.contains("启动较慢"), "{text}");
+        assert_eq!(text.contains("项目"), show);
+        assert!(!text.contains("not-for-display") && !text.contains("[31m"));
     }
 }

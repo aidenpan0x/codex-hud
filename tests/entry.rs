@@ -41,6 +41,7 @@ fn route_matrix_and_opaque_args() {
         (Auto, &["resume", "--last"], Hud),
         (Auto, &["fork"], Hud),
         (Auto, &["-m", "gpt"], Direct),
+        (Auto, &["here"], Direct),
         (Auto, &["sessions"], Direct),
         (Auto, &["attach", "id"], Direct),
         (Explicit, &["--model", "gpt"], Hud),
@@ -151,6 +152,8 @@ fn route_matrix_and_opaque_args() {
 fn explicit_management_precedes_cli_and_never_falls_through() {
     use Route::*;
     let cases: &[(&[&str], Route)] = &[
+        (&["here"], Here),
+        (&["here", "extra"], Reject),
         (&["sessions"], Sessions),
         (&["attach", "id"], Attach),
         (&["sessions", "extra"], Reject),

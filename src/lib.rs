@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod ownership;
 pub mod panel;
 pub mod performance;
+mod project;
 pub mod provider;
 pub mod recovery;
 pub mod session;

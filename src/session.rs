@@ -30,7 +30,7 @@ pub struct Summary {
     pub status: Status,
 }
 
-fn status(store: &Store) -> Result<Status> {
+pub(crate) fn status(store: &Store) -> Result<Status> {
     if store.load()?.state != State::Released || store.result()?.is_some() {
         return Ok(Status::Expired);
     }
@@ -75,7 +75,7 @@ pub async fn attach(id: &str) -> Result<i32> {
 
 pub async fn attach_with(root: &Path, id: &str) -> Result<i32> {
     let store = Store::open(root, id)?;
-    drive(&store, None).await
+    drive(&store, None, None).await
 }
 
 // Only stop the client we created. A retained server may still have other panes.
@@ -109,20 +109,39 @@ async fn interrupted(store: &Store, client: Option<&mut Child>) -> Result<i32> {
 /// The initial launcher already has a reservation on its inherited socket.
 /// Both callers confirm it immediately before starting the tmux client.
 pub async fn join(store: &Store, control: impl Into<Handoff>) -> Result<i32> {
-    drive(store, Some(control.into())).await
+    drive(store, Some(control.into()), None).await
 }
 
-async fn drive(store: &Store, mut initial: Option<Handoff>) -> Result<i32> {
+pub(crate) async fn attach_project(store: &Store, revision: u64) -> Result<i32> {
+    let socket = timeout(
+        Duration::from_secs(1),
+        tokio::net::UnixStream::connect(store.control()),
+    )
+    .await??;
+    drive(store, Some(socket.into()), Some(revision)).await
+}
+
+async fn drive(
+    store: &Store,
+    mut initial: Option<Handoff>,
+    mut revision: Option<u64>,
+) -> Result<i32> {
     let mut online = initial.is_some();
     let mut client: Option<Child> = None;
     let mut detached = None;
     'connect: loop {
         let (mut control, pending, mut queued) = if let Some(mut handoff) = initial.take() {
-            if send(&mut handoff.socket, Control::Attach).await.is_err() {
+            let request = revision.map_or(Control::Attach, Control::ProjectAttach);
+            if send(&mut handoff.socket, request).await.is_err() {
                 continue;
             }
             (handoff.socket, handoff.pending, None)
         } else {
+            // Project lookup must never elect a replacement or replay an
+            // ambiguous attempt as an unchecked manual attach.
+            if revision.is_some() {
+                return Err(invalid());
+            }
             match recover(store, client.as_ref().and_then(Child::id)).await {
                 Ok(Recovery::ResultCode(code)) => {
                     if let Some(child) = &mut client {
@@ -194,6 +213,12 @@ async fn drive(store: &Store, mut initial: Option<Handoff>) -> Result<i32> {
                         let _ = send(&mut control, Control::ClientGone).await;
                         continue;
                     }
+                    if let Some(expected) = revision.take()
+                        && !crate::project::Project::load(store)?
+                            .confirmed(expected, target.upper_pid)
+                    {
+                        return Err(invalid());
+                    }
                     client = Some(Tmux::attach(store, &target, ticket)?);
                 }
                 Control::Deny => {
@@ -222,10 +247,77 @@ async fn drive(store: &Store, mut initial: Option<Handoff>) -> Result<i32> {
                             store.id()
                         );
                     }
+                    if revision.is_some() {
+                        return Err(invalid());
+                    }
                     return Ok(code.into());
                 }
                 _ => return Err(invalid()),
             }
         }
     }
+}
+
+pub enum ProjectAction {
+    // Only the automatic no-match path holds the project lock until Release.
+    Launch(Option<fs::File>),
+    Done(i32),
+}
+
+pub async fn select_project(root: &Path, auto: bool) -> Result<ProjectAction> {
+    use ProjectAction::{Done, Launch};
+    let mut items = crate::project::candidates(root)?;
+    if auto && items.is_empty() {
+        let guard = match crate::project::launch_lock(root) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                eprintln!("当前项目正在启动，请稍后重试。");
+                return Ok(Done(1));
+            }
+            Err(e) => return Err(e),
+        };
+        items = crate::project::candidates(root)?;
+        if items.is_empty() {
+            return Ok(Launch(Some(guard)));
+        }
+        // Never hold a lock while waiting for input or a tmux client.
+    }
+    if items.is_empty() {
+        eprintln!("当前项目没有会话。使用 codex-hud-rs 新建。");
+        return Ok(Done(1));
+    }
+    let index = if items.len() == 1 && items[0].ready() {
+        0
+    } else {
+        eprintln!("当前项目的 Codex 会话");
+        for (i, item) in items.iter().enumerate() {
+            eprintln!("  {:>2}  {}", i + 1, item.describe());
+        }
+        if !auto && !items.iter().any(|item| item.ready()) {
+            eprintln!("使用 codex-hud-rs 新建，或用 codex-hud-rs attach ID 手动接回。");
+            return Ok(Done(1));
+        }
+        let new = if auto { "，n 新建" } else { "" };
+        eprint!("输入编号接回{new}，回车取消 > ");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if auto && line.trim().eq_ignore_ascii_case("n") {
+            return Ok(Launch(None));
+        }
+        let Some(index) = line
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| items.get(i).is_some_and(|item| item.ready()))
+        else {
+            return Ok(Done(1));
+        };
+        index
+    };
+    let target = items.remove(index);
+    let id = target.store.id().to_owned();
+    target.attach().await.map(Done).inspect_err(|_| {
+        eprintln!("会话 {id} 不再可用，请重新选择。");
+    })
 }

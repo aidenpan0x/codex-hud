@@ -32,13 +32,14 @@ with open('input', 'wb', buffering=0) as f:
 sys.exit(42)
 "#;
 
-fn wait(mut check: impl FnMut() -> bool, label: &str) {
+fn wait(check: impl FnMut() -> bool, label: &str) {
+    wait_for(Duration::from_secs(10), check, label)
+}
+
+fn wait_for(limit: Duration, mut check: impl FnMut() -> bool, label: &str) {
     let start = Instant::now();
     while !check() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out waiting for {label}"
-        );
+        assert!(start.elapsed() < limit, "timed out waiting for {label}");
         thread::sleep(Duration::from_millis(40));
     }
 }
@@ -236,13 +237,16 @@ impl Drop for Fixture {
 struct Peer(Child, std::sync::mpsc::Receiver<std::io::Result<String>>);
 impl Peer {
     fn new(f: &Fixture) -> Result<Self> {
+        Self::in_dir(f, &f.dir())
+    }
+    fn in_dir(f: &Fixture, dir: &Path) -> Result<Self> {
         let child = Command::new(f.file("codex/codex-hud-rs"))
             .env_clear()
             .current_dir(f.home.path())
             .env("HOME", f.home.path())
             .env("PATH", &f.path)
             .arg("provider")
-            .arg(f.dir().join("data"))
+            .arg(dir.join("data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -261,8 +265,11 @@ impl Peer {
         Self(child, rx)
     }
     fn read(&mut self) -> String {
+        self.read_at("/fixture")
+    }
+    fn read_at(&mut self, cwd: &str) -> String {
         let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://codex-hud/footer","_meta":{"com.openai/codex-statusline-state":{
-            "thread":{"id":"a","model":{"id":"other-candidate"},"workspace":{"cwd":"/fixture"},"usage":{"context":{"used_percentage":3}}},
+            "thread":{"id":"a","model":{"id":"other-candidate"},"workspace":{"cwd":cwd},"usage":{"context":{"used_percentage":3}}},
             "account":{"rate_limits":[{"limit_id":"codex","primary_limit":{"used_percent":100,"window_minutes":300}}]}
         }}}});
         writeln!(self.0.stdin.as_mut().unwrap(), "{req}").unwrap();
@@ -547,7 +554,8 @@ fn terminal_contract() -> Result<()> {
     assert!(fs::read(a.file("input"))?.ends_with(b"\x03"));
     a.cleaned();
     let mut output = String::new();
-    wait(
+    wait_for(
+        Duration::from_secs(19),
         || {
             output += &second.drain();
             b.show("#{window_panes}") == "1" && output.contains("Check provider registration")
@@ -863,5 +871,282 @@ exec "$HOME/real-tmux" "$@"
     t.send(b"\x03");
     assert_eq!(t.finish().0, 42);
     f.cleaned();
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated zsh and private tmux server"]
+fn here_reuses_only_a_confirmed_project_without_replaying_codex() -> Result<()> {
+    let f = Fixture::new(true)?;
+    fs::create_dir(f.file(".git"))?;
+    fs::create_dir(f.file("sub"))?;
+    fs::create_dir(f.file("linked"))?;
+    fs::write(f.file("linked/.git"), "gitdir: ../.git/worktrees/linked")?;
+    let mut first = f.shell("codex-hud-rs")?;
+    let pid = f.ready(&mut first);
+    let mut peer = Peer::new(&f)?;
+    let cwd = f.home.path().to_str().unwrap();
+    wait(|| peer.read_at(cwd) == "null", "first frame");
+    first.send(b"\x02d");
+    assert_eq!(first.finish().0, 0);
+    wait(|| f.sessions().contains("可接回"), "available");
+    let miss = f.shell("cd linked && codex-hud-rs here")?.finish();
+    assert_eq!(miss.0, 1, "{miss:?}");
+    assert!(!f.file("linked/calls").exists());
+    let mut same = f.shell("cd sub && codex-hud-rs here")?;
+    assert_eq!(f.ready(&mut same), pid);
+    f.verify(&pid);
+    assert!(!f.file("sub/calls").exists());
+    same.send(b"\x03");
+    assert_eq!(same.finish().0, 42);
+    f.cleaned();
+    Ok(())
+}
+
+fn start_detached(f: &Fixture, command: &str) -> Result<(String, String, Peer)> {
+    let mut t = f.shell(command)?;
+    let mut id = String::new();
+    wait(
+        || {
+            t.drain();
+            for line in f.sessions().lines() {
+                if let Some(s) = line.strip_suffix(" 使用中") {
+                    let path = f.root.join(s).join("tmux");
+                    if tmux(&path, &["display-message", "-p", "#{session_attached}"]) == "1" {
+                        id = s.to_owned();
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        "new session",
+    );
+    let dir = f.root.join(&id);
+    let pid = tmux(
+        &dir.join("tmux"),
+        &["display-message", "-p", "-t", "%0", "#{pane_pid}"],
+    );
+    // tmux can report attached before the fixture reaches its input loop.
+    wait(
+        || {
+            t.drain();
+            tmux(&dir.join("tmux"), &["capture-pane", "-p", "-t", "%0"]).contains("scroll-499")
+        },
+        "fixture input ready",
+    );
+    let mut peer = Peer::in_dir(f, &dir)?;
+    wait(
+        || peer.read_at(f.home.path().to_str().unwrap()) == "null",
+        "project confirmation",
+    );
+    t.send(b"\x02d");
+    assert_eq!(t.finish().0, 0);
+    wait(
+        || f.sessions().contains(&format!("{id} 可接回")),
+        "detached",
+    );
+    Ok((id, pid, peer))
+}
+
+#[test]
+#[ignore = "isolated multi-session selector"]
+fn project_selector_never_picks_an_arbitrary_session() -> Result<()> {
+    let f = Fixture::new(true)?;
+    let (a, pid, mut first_peer) = start_detached(&f, "codex-hud-rs")?;
+    let (b, _, _second) = start_detached(&f, "codex-hud-rs")?;
+    assert_ne!(a, b);
+    let mut picker = f.shell("codex-hud-rs here")?;
+    let mut out = String::new();
+    wait(
+        || {
+            out += &picker.drain();
+            assert!(picker.child.try_wait().unwrap().is_none(), "{out}");
+            out.contains(&a) && out.contains(&b)
+        },
+        "both project choices",
+    );
+    // A stale choice cannot attach even when the project changes back.
+    let sock = f.root.join(&a).join("tmux");
+    let select_a: &[u8] = if a < b { b"1\n" } else { b"2\n" };
+    first_peer.read_at("/elsewhere");
+    wait(
+        || {
+            fs::read_to_string(f.root.join(&a).join("project.json"))
+                .unwrap()
+                .contains("\"verified\":false")
+        },
+        "stale revision",
+    );
+    let cwd = f.home.path().to_str().unwrap();
+    first_peer.read_at(cwd);
+    wait(
+        || {
+            fs::read_to_string(f.root.join(&a).join("project.json"))
+                .unwrap()
+                .contains("\"verified\":true")
+        },
+        "new revision",
+    );
+    picker.send(select_a);
+    assert_ne!(picker.finish().0, 0);
+    assert_eq!(
+        tmux(&sock, &["display-message", "-p", "#{session_attached}"]),
+        "0"
+    );
+    let mut picker = f.shell("codex-hud-rs here")?;
+    let mut out = String::new();
+    wait(
+        || {
+            out += &picker.drain();
+            out.contains(&a) && out.contains(&b)
+        },
+        "fresh choices",
+    );
+    picker.send(select_a);
+    wait(
+        || tmux(&sock, &["display-message", "-p", "#{session_attached}"]) == "1",
+        "chosen target",
+    );
+    assert_eq!(
+        tmux(&sock, &["display-message", "-p", "-t", "%0", "#{pane_pid}"]),
+        pid
+    );
+    assert_eq!(fs::read_to_string(f.file("calls"))?.lines().count(), 2);
+    picker.send(b"\x03");
+    assert_eq!(picker.finish().0, 42);
+    Ok(())
+}
+
+const AUTO: &str = "export CODEX_HUD_CONFIG=$HOME/auto.json; source \"$HUD_INIT\"; codex";
+
+#[test]
+#[ignore = "private tmux project routing"]
+fn auto_attach_checks_workspace_and_never_steals_or_replays() -> Result<()> {
+    let f = Fixture::new(true)?;
+    fs::write(f.file("auto.json"), r#"{"sessions":{"autoAttach":true}}"#)?;
+    let (id, pid, mut peer) = start_detached(&f, "codex-hud-rs")?;
+    let sock = f.root.join(&id).join("tmux");
+    let mut resumed = f.shell(AUTO)?;
+    wait(
+        || {
+            resumed.drain();
+            assert_eq!(
+                fs::read_to_string(f.file("calls")).unwrap().lines().count(),
+                1
+            );
+            tmux(&sock, &["display-message", "-p", "#{session_attached}"]) == "1"
+        },
+        "automatic attach",
+    );
+    assert_eq!(
+        tmux(&sock, &["display-message", "-p", "-t", "%0", "#{pane_pid}"]),
+        pid
+    );
+    let mut busy = f.shell(AUTO)?;
+    let mut out = String::new();
+    wait(
+        || {
+            out += &busy.drain();
+            out.contains("使用中")
+        },
+        "busy choice",
+    );
+    busy.send(b"\n");
+    assert_ne!(busy.finish().0, 0);
+    resumed.send(b"\x02d");
+    assert_eq!(resumed.finish().0, 0);
+    wait(|| f.sessions().contains("可接回"), "available");
+    peer.read_at("/another/workspace");
+    wait(
+        || {
+            fs::read_to_string(f.root.join(&id).join("project.json"))
+                .unwrap()
+                .contains("\"verified\":false")
+        },
+        "scope invalidation",
+    );
+    assert_eq!(f.shell("codex-hud-rs here")?.finish().0, 1);
+    let mut pick = f.shell(AUTO)?;
+    let mut out = String::new();
+    wait(
+        || {
+            out += &pick.drain();
+            out.contains("工作区未确认")
+        },
+        "drift warning",
+    );
+    pick.send(b"n\n");
+    wait(
+        || {
+            pick.drain();
+            fs::read_to_string(f.file("calls")).unwrap().lines().count() == 2
+        },
+        "explicit new",
+    );
+    assert_eq!(
+        tmux(&sock, &["display-message", "-p", "#{session_attached}"]),
+        "0"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "two concurrent shells, isolated private tmux"]
+fn two_auto_launchers_create_only_one_process() -> Result<()> {
+    let f = Fixture::new(true)?;
+    fs::write(f.file("auto.json"), r#"{"sessions":{"autoAttach":true}}"#)?;
+    let mut a = f.shell(AUTO)?;
+    let mut b = f.shell(AUTO)?;
+    let mut output = String::new();
+    wait(
+        || {
+            output += &a.drain();
+            output += &b.drain();
+            let count = fs::read_to_string(f.file("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count();
+            assert!(count <= 1, "started {count} Codex processes");
+            count == 1
+                && (output.contains("使用中")
+                    || output.contains("正在启动")
+                    || output.contains("准备中"))
+        },
+        "one launch, one refusal or choice",
+    );
+    assert_eq!(f.sessions().lines().count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated account change and private tmux"]
+fn auto_attach_requires_unchanged_auth_and_explicit_new_still_works() -> Result<()> {
+    let f = Fixture::new(true)?;
+    fs::write(f.file("auto.json"), r#"{"sessions":{"autoAttach":true}}"#)?;
+    fs::write(f.file(".codex/auth.json"), "{}")?;
+    let (id, _, _peer) = start_detached(&f, "codex-hud-rs")?;
+    fs::write(f.file(".codex/auth.json"), r#"{"account":"changed"}"#)?;
+    let mut picker = f.shell(AUTO)?;
+    let mut out = String::new();
+    wait(
+        || {
+            out += &picker.drain();
+            assert_eq!(
+                tmux(
+                    &f.root.join(&id).join("tmux"),
+                    &["display-message", "-p", "#{session_attached}"]
+                ),
+                "0"
+            );
+            out.contains("账号")
+        },
+        "account change warning",
+    );
+    picker.send(b"\n");
+    assert_ne!(picker.finish().0, 0);
+    let (other, _, _second) = start_detached(&f, "CODEX_HUD_CONFIG=$HOME/auto.json codex-hud-rs")?;
+    assert_ne!(id, other);
+    assert_eq!(fs::read_to_string(f.file("calls"))?.lines().count(), 2);
     Ok(())
 }

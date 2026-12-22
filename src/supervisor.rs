@@ -63,7 +63,7 @@ fn store_for(socket: &Path) -> Result<Store> {
     Ok(store)
 }
 
-pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
+pub async fn serve(socket: &Path, mut settings: Settings) -> Result<()> {
     let store = store_for(socket)?;
     let owner = store.claim()?;
     let listener = UnixListener::bind(socket)?;
@@ -74,7 +74,9 @@ pub async fn serve(socket: &Path, settings: Settings) -> Result<()> {
         .mode(0o600)
         .open(store.dir().join("settings.json"))?;
     // Resolve before MCP filters the environment or changes working directory.
-    let home = crate::entry::codex_home(&env::current_dir()?).ok_or_else(invalid)?;
+    let cwd = env::current_dir()?;
+    let home = crate::entry::codex_home(&cwd).ok_or_else(invalid)?;
+    settings.startup_directory = cwd.to_str().map(PathBuf::from);
     serde_json::to_writer(file, &(&settings, home))?;
     run(owner, listener, settings).await
 }
@@ -103,6 +105,7 @@ pub async fn replace(socket: &Path) -> Result<()> {
         tmux,
         layout,
         panel: None,
+        project: None,
         launcher: None,
         awaiting_resume: false,
         expires: None,
@@ -175,6 +178,9 @@ fn inherited() -> Result<UnixStream> {
     UnixStream::from_std(socket)
 }
 
+const REGISTRATION_WARNING: Duration = Duration::from_secs(5);
+const REGISTRATION_LIMIT: Duration = Duration::from_secs(15);
+
 async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<()> {
     let store = owner.store();
     // Recovery never enters the boot path. Refuse even a valid old record.
@@ -207,18 +213,20 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
     let tmux = tmux.ok_or_else(invalid)?;
     // A vanished launcher cannot cancel or replay a committed release.
     let online = send(&mut launcher.socket, Control::Released).await.is_ok();
+    let project = crate::project::Project::load(store).ok();
     let mut session = Session {
         owner,
         tmux,
         layout,
         panel: Some(panel),
+        project,
         launcher: None,
         awaiting_resume: false,
         expires: None,
         candidates: BTreeMap::new(),
         grant: SenderGrant::default(),
         next: 0,
-        provider_deadline: Some(released_at + Duration::from_secs(5)),
+        provider_deadline: Some(released_at + REGISTRATION_LIMIT),
     };
     if online {
         let reservation = session.reserve(&actual)?;
@@ -307,6 +315,8 @@ async fn prepare(
     if !layout.ready() {
         return Err(invalid());
     }
+    // Project discovery is optional. A failure must not prevent a manual session.
+    let _ = crate::project::Project::record(store, targets.upper_pid);
     send(&mut launcher.socket, Control::Prepared).await?;
     tokio::select! {
         msg = launcher.read() => if msg? != Control::Release { return Err(invalid()) },
@@ -364,6 +374,7 @@ struct Session {
     tmux: Tmux,
     layout: Layout,
     panel: Option<Panel>,
+    project: Option<crate::project::Project>,
     launcher: Option<Peer>,
     awaiting_resume: bool,
     expires: Option<Instant>,
@@ -494,6 +505,20 @@ impl Session {
 
     async fn admit(&mut self, mut peer: Peer, request: Control, t: &Targets) -> Result<()> {
         peer.decoder = Decoder::new(Channel::Control, Role::Launcher);
+        if let Control::ProjectAttach(revision) = request {
+            let valid = self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.confirmed(revision, t.upper_pid))
+                && !self.layout.disabled()
+                && t.panel.is_some()
+                && !t.dead
+                && self.candidates.keys().any(|id| self.grant.can_send(*id));
+            if !valid {
+                let _ = send(&mut peer.socket, Control::Deny).await;
+                return Ok(());
+            }
+        }
         let resuming = matches!(request,Control::Resume(pid) if self.launcher.is_none() && Tmux::attached(self.owner.store(),pid).unwrap_or(false));
         if t.dead && self.launcher.is_none() {
             if resuming {
@@ -554,6 +579,10 @@ impl Session {
         }
         // An orderly CLI exit can close MCP slightly before the upper dies.
         // Disable immediately, but report only to a still-live attached session.
+        // The 500ms reader handoff has a separate deadline. Only warn at boot.
+        let mut warning = self
+            .provider_deadline
+            .map(|end| end - (REGISTRATION_LIMIT - REGISTRATION_WARNING));
         let mut hint_due: Option<Instant> = None;
         let mut hint_pending = false;
         let mut inspect = true;
@@ -581,6 +610,15 @@ impl Session {
                     if !status?.success() { return Err(invalid()) }
                     watch = self.tmux.watch()?;
                     inspect = true;
+                    continue
+                }
+                _ = async { sleep_until(warning.unwrap()).await }, if warning.is_some() => {
+                    warning = None;
+                    if self.provider_deadline.is_some() && !self.grant.switching()
+                        && let Some(peer) = self.panel.as_mut().and_then(|panel| panel.peer.as_mut())
+                    {
+                        let _ = send(&mut peer.socket, Control::SlowRegistration).await;
+                    }
                     continue
                 }
                 _ = async { sleep_until(self.provider_deadline.unwrap()).await }, if self.provider_deadline.is_some() => {
@@ -654,7 +692,7 @@ impl Session {
                 }
                 (id, msg) = candidate_message(&mut self.candidates) => {
                     if !self.candidates[&id].identified {
-                        if let Ok(request @ (Control::Attach | Control::Resume(_)))=msg {
+                        if let Ok(request @ (Control::Attach | Control::ProjectAttach(_) | Control::Resume(_)))=msg {
                             let peer = self.candidates.remove(&id).unwrap();
                             let t = self.tmux.inspect()?;
                             self.admit(peer,request,&t).await?;
@@ -712,6 +750,14 @@ impl Session {
         Ok(true)
     }
 
+    fn workspace(&mut self, verified: bool) {
+        if let Some(project) = &mut self.project
+            && project.update(self.owner.store(), verified).is_err()
+        {
+            self.project = None;
+        }
+    }
+
     // True means global disable.
     async fn provider(&mut self, id: u64, msg: Result<Control>) -> bool {
         if self.provider_deadline.is_some_and(|t| Instant::now() >= t) {
@@ -726,8 +772,16 @@ impl Session {
                 self.grant.register(id);
                 return false;
             }
+            Ok(Control::Workspace(matches)) if self.grant.can_send(id) => {
+                self.workspace(matches);
+                return false;
+            }
             Ok(Control::Claim) => {
+                let was_owner = self.grant.can_send(id);
                 let claim = self.claim_reader(id).await;
+                if !was_owner && matches!(claim, Ok(true)) {
+                    self.workspace(false);
+                }
                 let socket = &mut self.candidates.get_mut(&id).unwrap().socket;
                 let ok = match claim {
                     Ok(true) => {
@@ -750,6 +804,7 @@ impl Session {
                         self.candidates[&next].in_upper_session(&self.tmux)
                     }) =>
             {
+                self.workspace(false);
                 self.candidates.remove(&id);
                 self.provider_deadline = Some(Instant::now() + Duration::from_millis(500));
                 return false;

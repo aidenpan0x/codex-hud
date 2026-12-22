@@ -65,7 +65,7 @@ fn private(meta: &Metadata, expected_uid: u32, mode: u32) -> bool {
     meta.uid() == expected_uid && meta.mode() & 0o7777 == mode
 }
 
-fn check_dir(dir: &Path) -> Result<()> {
+pub(crate) fn check_dir(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || !private(&meta, uid(), 0o700) {
         return Err(invalid());
@@ -110,7 +110,7 @@ fn open_private(path: &Path, writable: bool) -> Result<File> {
     Err(invalid())
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let file = open_private(path, false)?;
     if file.metadata()?.len() > 4096 {
         return Err(invalid());
@@ -118,7 +118,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| invalid())
 }
 
-fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     let temp = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(invalid)?)?;
     file_identity(&temp.as_file().metadata()?)?;
     serde_json::to_writer(temp.as_file(), value)?;
@@ -157,6 +157,31 @@ fn directory(root: &Path, id: &str) -> Result<PathBuf> {
         }
     }
     Ok(dir)
+}
+
+// Never unlink a lock file on release. A second opener could otherwise
+// acquire a new inode while the original file is still locked.
+pub(crate) fn lock_project(root: &Path, name: &str) -> Result<File> {
+    directory(root, "0000000000000000")?;
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(root)
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    check_dir(root)?;
+    let path = root.join(name);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)?;
+    if file_identity(&file.metadata()?)? != file_identity(&fs::symlink_metadata(path)?)? {
+        return Err(invalid());
+    }
+    file.try_lock()?;
+    Ok(file)
 }
 
 impl Store {
