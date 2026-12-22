@@ -234,6 +234,11 @@ pub(crate) fn background(cmd: &mut Command) -> Result<UnixStream> {
 }
 
 pub fn wait_and_exec(socket: &Path) -> Result<()> {
+    wait_and_exec_with(socket, |_| {})
+}
+
+/// Apply per-session terminal settings only after the supervisor releases the CLI.
+pub fn wait_and_exec_with(socket: &Path, configure: impl FnOnce(&mut Command)) -> Result<()> {
     let deadline = std::time::Instant::now() + PREPARE;
     let mut reader = io::BufReader::new(Socket::connect(socket)?);
     let mut read_frame = || -> Result<Vec<u8>> {
@@ -289,5 +294,7 @@ pub fn wait_and_exec(socket: &Path) -> Result<()> {
         return Err(invalid());
     }
     drop(reader);
-    Err(Command::new(cli).args(args).exec())
+    let mut cmd = Command::new(cli);
+    configure(&mut cmd);
+    Err(cmd.args(args).exec())
 }

@@ -84,7 +84,7 @@ The runtime directory defaults to `/private/tmp/codex-hud-<UID>`, where UID is y
 
 ### First frame and project sessions
 
-The panel shows the launch directory and startup progress before Codex sends data. It updates the waiting message after three seconds. If the provider has not registered five seconds after Codex is released, the panel warns and continues waiting until 15 seconds. Missing this deadline disables the panel and leaves Codex running. A registered provider has no such deadline for its first snapshot. Git and history data arrive in the background.
+The panel stays blank until Codex sends its first status update. If the provider fails to register within 15 seconds, the panel closes and Codex keeps running. Once registered, the provider has no deadline for its first update. Git and history data arrive in the background.
 
 Run **`codex-hud-rs here`** outside tmux. A single confirmed, detached session with a working panel reconnects directly. Choose a number for multiple candidates or press Enter to cancel. No match returns 1 and never launches Codex. Run **`codex-hud-rs`** to start a separate session.
 
@@ -132,6 +132,8 @@ Save this example to `$CODEX_HUD_CONFIG` or merge the fields you want into your 
 | `display.contextValue` | Choose `both` (default), `percent`, `tokens` or `remaining` |
 | `display.timeFormat` | `relative` (default) shows a countdown, `absolute` shows the reset time and `both` shows both |
 | `gitStatus.enabled`, `gitStatus.showFileStats` | Control Git queries and the line counts and filenames respectively. Both default to on |
+
+With `display.nativeStatusline` set to `off`, a helper process relays Codex stdout through a private pseudo-terminal for the session. For the first 15 seconds it hides the `Initializing status line…` footer drawn by Codex CLI 0.179.0. Keyboard input still goes directly to Codex. If the extra terminal cannot be allocated or Codex changes its drawing format, the startup message may appear.
 
 The [extended example](local.example.json) enables options such as workspace headlines and worktree names that are off by default.
 

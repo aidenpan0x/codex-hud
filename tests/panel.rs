@@ -7,7 +7,7 @@ use codex_hud_rs::{
     },
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
     backend::{CrosstermBackend, TestBackend},
@@ -447,8 +447,7 @@ async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
         let mut screen = vt100::Parser::new(10, 160, 0);
         screen.process(&output.0.take());
         let startup = screen.screen().contents();
-        assert!(startup.contains("Codex HUD"), "{startup:?}");
-        assert!(!startup.contains("0%"));
+        assert!(startup.is_empty(), "{startup:?}");
         for seq in 1..=3 {
             s.key.seq = seq;
             s.collected_at = format!("2026-12-19T05:00:0{seq}Z");
@@ -488,7 +487,7 @@ async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
 
 #[tokio::test]
 async fn failed_draw_has_no_ack() {
-    // Let the local startup frame succeed, then fail the first real snapshot.
+    // Fail the first real snapshot after the panel signals readiness.
     let fail = std::rc::Rc::new(std::cell::Cell::new(false));
     struct Broken(std::rc::Rc<std::cell::Cell<bool>>);
     impl io::Write for Broken {
@@ -857,22 +856,18 @@ fn expanded_layout_matches_project_meters_and_activity_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn startup_in_one_row_preserves_privacy_and_shows_late_registration() {
-    for show in [false, true] {
-        let mut term = Terminal::new(TestBackend::new(100, 1)).unwrap();
+async fn startup_stays_blank_until_data_even_on_resize_and_late_registration() {
+    for height in [1, 10] {
+        let mut term = Terminal::new(TestBackend::new(100, height)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (control, mut boss) = UnixStream::pair().unwrap();
-        let mut cfg = Settings::default();
-        cfg.display.show_project = show;
-        cfg.path_levels = Some(1);
-        cfg.startup_directory = Some("/not-for-display/项目\x1b[31m".into());
-        let run = run_panel_io(
-            control,
-            dir.path().join("data"),
-            cfg,
-            &mut term,
-            stream::pending(),
-        );
+        let cfg = Settings {
+            startup_directory: Some("/not-for-display/项目".into()),
+            ..Settings::default()
+        };
+        let events =
+            stream::iter([Ok(Event::Resize(100, height)), Ok(f8())]).chain(stream::pending());
+        let run = run_panel_io(control, dir.path().join("data"), cfg, &mut term, events);
         let driver = async move {
             assert_eq!(
                 read(&mut boss).await,
@@ -890,8 +885,6 @@ async fn startup_in_one_row_preserves_privacy_and_shows_late_registration() {
         let (result, ()) = tokio::join!(run, driver);
         result.unwrap();
         let text = screen(&term);
-        assert!(text.contains("启动较慢"), "{text}");
-        assert_eq!(text.contains("项目"), show);
-        assert!(!text.contains("not-for-display") && !text.contains("[31m"));
+        assert!(text.trim().is_empty(), "{text:?}");
     }
 }

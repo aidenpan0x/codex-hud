@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::net::UnixStream;
 
+mod quiet;
+
 fn absolute(key: &str) -> Result<Option<PathBuf>> {
     match env::var_os(key).map(PathBuf::from) {
         Some(p) if !p.is_absolute() => Err(ErrorKind::InvalidInput.into()),
@@ -75,13 +77,22 @@ async fn run(mut args: Vec<OsString>) -> Result<i32> {
                     return supervisor::serve(socket, settings()?).await.map(|_| 0);
                 }
                 Some("__recover") => return supervisor::replace(socket).await.map(|_| 0),
-                Some("__wait") => return launch::wait_and_exec(socket).map(|_| 0),
+                Some("__quiet_stdout") => return quiet::relay().await.map(|_| 0),
+                Some("__wait") => {
+                    return launch::wait_and_exec_with(socket, |cmd| {
+                        if frozen(socket).is_ok_and(|(cfg, _)| !cfg.display.show_native_fallback) {
+                            // Hide the built-in metrics until the MCP provider takes over.
+                            cmd.args(["-c", "tui.status_line=[]"]);
+                            if let Ok(output) = quiet::output(socket) {
+                                cmd.stdout(output);
+                            }
+                        }
+                    })
+                    .map(|_| 0);
+                }
                 Some("__panel") => {
                     let control = UnixStream::connect(socket).await?;
-                    let mut cfg = frozen(socket)?.0;
-                    if socket.file_name().is_none_or(|name| name != "p1") {
-                        cfg.startup_directory = None;
-                    }
+                    let cfg = frozen(socket)?.0;
                     panel::run_panel(control, socket.with_file_name("data"), cfg).await?;
                     return Ok(0);
                 }

@@ -305,6 +305,63 @@ fn stalled_partial_reply_has_a_deadline() {
 }
 
 #[test]
+#[ignore = "isolated zsh and private tmux server"]
+fn quiet_start_preserves_input_resize_and_normal_output() -> Result<()> {
+    let f = Fixture::new(true)?;
+    fs::write(
+        f.file("quiet.json"),
+        r#"{"display":{"nativeStatusline":"off"}}"#,
+    )?;
+    fs::write(
+        f.file("codex/bin"),
+        r#"#!/usr/bin/env python3
+import os, tty
+tty.setraw(0)
+assert os.isatty(1)
+def size():
+    return os.get_terminal_size(1).lines
+def write(text):
+    os.write(1, text.encode())
+write('ordinary: Initializing status line…')
+write(f'\033[{size()-1};1H\033[39;49m  Initializing status line…\033[39m')
+write(f'\033[{size()};1H? for shortcuts')
+while True:
+    key = os.read(0,1)
+    if key == b'q': break
+    write(f'\033[2;1Hrows={size()}')
+"#,
+    )?;
+    let mut t = f.shell("CODEX_HUD_CONFIG=$HOME/quiet.json codex-hud-rs")?;
+    f.ready(&mut t);
+    wait(
+        || {
+            t.drain();
+            f.capture("%0").contains("? for shortcuts")
+        },
+        "startup footer",
+    );
+    let upper = f.capture("%0");
+    assert!(upper.contains("ordinary: Initializing status line…"));
+    assert_eq!(upper.matches("Initializing status line…").count(), 1);
+    t.master.resize(size(52))?;
+    wait(
+        || {
+            t.drain();
+            t.send(b"r");
+            let height = f.show("#{pane_height}");
+            height != "46"
+                && !height.is_empty()
+                && f.capture("%0").contains(&format!("rows={height}"))
+        },
+        "resized stdout and keyboard input",
+    );
+    t.send(b"q");
+    assert_eq!(t.finish().0, 0);
+    f.cleaned();
+    Ok(())
+}
+
+#[test]
 #[ignore = "isolated account labels and private tmux server"]
 fn filtered_peer_uses_launcher_home() -> Result<()> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

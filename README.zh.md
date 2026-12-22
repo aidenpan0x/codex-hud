@@ -84,7 +84,7 @@ source "$HOME/src/codex-hud/integration/hud.zsh"
 
 ### 首屏与按项目接回
 
-启动时底栏先显示启动目录和等待提示。3 秒内没有数据时，提示会更新。放行 Codex 后 5 秒仍未注册状态服务，底栏会显示慢启动提示，并继续等待到 15 秒。超过注册期限只关闭底栏，保留 Codex。服务已注册时，等待第一份状态不受 15 秒限制。Git 和历史统计在后台补齐。
+底栏在收到 Codex 第一份状态数据后才显示内容。放行 Codex 后 15 秒内未注册状态服务时，底栏会关闭，Codex 继续运行。服务已注册时，等待第一份状态不受 15 秒限制。Git 和历史统计在后台补齐。
 
 在 tmux 外运行 **`codex-hud-rs here`**。当前项目只有一个已确认、未占用且带底栏的会话时，直接接回。存在多个候选时输入编号，回车取消。没有可接回的会话时返回 1，绝不新建。要单独新建，直接运行 **`codex-hud-rs`**。
 
@@ -132,6 +132,8 @@ mkdir -p "$HOME/.config/codex-hud"
 | `display.contextValue` | 支持 `both`（默认）、`percent`、`tokens`、`remaining` |
 | `display.timeFormat` | `relative`（默认）显示重置倒计时，`absolute` 显示重置时间，`both` 同时显示两者 |
 | `gitStatus.enabled`、`gitStatus.showFileStats` | 分别控制 Git 查询和增删行数及文件名，默认均开启 |
+
+`display.nativeStatusline` 设为 `off` 时，辅助进程通过独立的伪终端转发本次会话的 Codex 标准输出，前 15 秒会隐藏 Codex CLI 0.179.0 在快捷键上方绘制的 `Initializing status line…`。键盘输入仍直接交给 Codex。如果无法分配伪终端，或新版 Codex 改变绘制格式，启动提示可能再次出现。
 
 [扩展示例](local.example.json)开启了工作区标题和工作树名称，这两项默认关闭。
 

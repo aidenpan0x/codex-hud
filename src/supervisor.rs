@@ -178,7 +178,6 @@ fn inherited() -> Result<UnixStream> {
     UnixStream::from_std(socket)
 }
 
-const REGISTRATION_WARNING: Duration = Duration::from_secs(5);
 const REGISTRATION_LIMIT: Duration = Duration::from_secs(15);
 
 async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<()> {
@@ -579,10 +578,6 @@ impl Session {
         }
         // An orderly CLI exit can close MCP slightly before the upper dies.
         // Disable immediately, but report only to a still-live attached session.
-        // The 500ms reader handoff has a separate deadline. Only warn at boot.
-        let mut warning = self
-            .provider_deadline
-            .map(|end| end - (REGISTRATION_LIMIT - REGISTRATION_WARNING));
         let mut hint_due: Option<Instant> = None;
         let mut hint_pending = false;
         let mut inspect = true;
@@ -610,15 +605,6 @@ impl Session {
                     if !status?.success() { return Err(invalid()) }
                     watch = self.tmux.watch()?;
                     inspect = true;
-                    continue
-                }
-                _ = async { sleep_until(warning.unwrap()).await }, if warning.is_some() => {
-                    warning = None;
-                    if self.provider_deadline.is_some() && !self.grant.switching()
-                        && let Some(peer) = self.panel.as_mut().and_then(|panel| panel.peer.as_mut())
-                    {
-                        let _ = send(&mut peer.socket, Control::SlowRegistration).await;
-                    }
                     continue
                 }
                 _ = async { sleep_until(self.provider_deadline.unwrap()).await }, if self.provider_deadline.is_some() => {
