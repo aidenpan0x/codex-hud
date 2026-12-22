@@ -447,7 +447,8 @@ async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
         let mut screen = vt100::Parser::new(10, 160, 0);
         screen.process(&output.0.take());
         let startup = screen.screen().contents();
-        assert!(startup.is_empty(), "{startup:?}");
+        assert!(startup.starts_with("Codex HUD"), "{startup:?}");
+        assert!(!startup.contains("Context"));
         for seq in 1..=3 {
             s.key.seq = seq;
             s.collected_at = format!("2026-12-19T05:00:0{seq}Z");
@@ -856,13 +857,17 @@ fn expanded_layout_matches_project_meters_and_activity_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn startup_stays_blank_until_data_even_on_resize_and_late_registration() {
+async fn preview_respects_project_privacy_on_resize_and_late_registration() {
     for height in [1, 10] {
         let mut term = Terminal::new(TestBackend::new(100, height)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (control, mut boss) = UnixStream::pair().unwrap();
         let cfg = Settings {
-            startup_directory: Some("/not-for-display/项目".into()),
+            startup_directory: Some("/not-for-display/\x1b[32m项目\x1b[0m".into()),
+            display: codex_hud_rs::metrics::Display {
+                show_project: height == 1,
+                ..Settings::default().display
+            },
             ..Settings::default()
         };
         let events =
@@ -885,6 +890,10 @@ async fn startup_stays_blank_until_data_even_on_resize_and_late_registration() {
         let (result, ()) = tokio::join!(run, driver);
         result.unwrap();
         let text = screen(&term);
-        assert!(text.trim().is_empty(), "{text:?}");
+        assert!(text.contains("Codex HUD"), "{text:?}");
+        assert_eq!(text.contains("项目"), height == 1);
+        assert!(!text.contains("not-for-display"));
+        assert!(!text.contains("[32m"));
+        assert!(!text.contains("Context"));
     }
 }

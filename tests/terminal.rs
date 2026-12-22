@@ -323,8 +323,9 @@ def size():
 def write(text):
     os.write(1, text.encode())
 write('ordinary: Initializing status line…')
-write(f'\033[{size()-1};1H\033[39;49m  Initializing status line…\033[39m')
-write(f'\033[{size()};1H? for shortcuts')
+r = size() - 1
+write(f'\033[{r};3HInitializing\033[{r};16Hstatus\033[{r};23Hline…')
+write(f'\033[{size()};3H\033[1m←\033[{size()};9H\033[22magents · ? for shortcuts')
 while True:
     key = os.read(0,1)
     if key == b'q': break
@@ -340,6 +341,8 @@ while True:
         },
         "startup footer",
     );
+    // No provider has even registered, yet the lower pane is already useful.
+    assert!(f.capture("%1").contains("Codex HUD"));
     let upper = f.capture("%0");
     assert!(upper.contains("ordinary: Initializing status line…"));
     assert_eq!(upper.matches("Initializing status line…").count(), 1);

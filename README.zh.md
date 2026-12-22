@@ -53,7 +53,7 @@ codex-hud-rs sessions
 
 进入你的项目目录，运行 **`codex-hud-rs`**。上方应出现 Codex 输入区，下方显示 HUD。Cargo 只安装 `codex-hud-rs`，不会创建 `codex-hud` 别名或修改 shell 配置。
 
-启动器只为本次 Codex 进程传入 `--no-daemon` 和 MCP 状态栏配置，无需手动注册 MCP、选择 `/statusline` 或修改 `~/.codex/config.toml`。
+Codex 0.179.0 使用会话级配置时会进入独立模式。需要快速返回同一项目时，可开启下文的自动接回。启动器只为本次 Codex 进程传入 `--no-daemon` 和 MCP 状态栏配置，无需手动注册 MCP、选择 `/statusline` 或修改 `~/.codex/config.toml`。
 
 ### 可选的 zsh 自动启动
 
@@ -84,7 +84,7 @@ source "$HOME/src/codex-hud/integration/hud.zsh"
 
 ### 首屏与按项目接回
 
-底栏在收到 Codex 第一份状态数据后才显示内容。放行 Codex 后 15 秒内未注册状态服务时，底栏会关闭，Codex 继续运行。服务已注册时，等待第一份状态不受 15 秒限制。Git 和历史统计在后台补齐。
+启动时底栏先显示启动目录名，并在 macOS 上按配置显示内存用量。收到 Codex 第一份状态数据后，底栏切换到实际会话信息。放行 Codex 后 15 秒内未注册状态服务时，底栏会关闭，Codex 继续运行。服务已注册时，等待第一份状态不受 15 秒限制。Git 和历史统计在后台补齐。
 
 在 tmux 外运行 **`codex-hud-rs here`**。当前项目只有一个已确认、未占用且带底栏的会话时，直接接回。存在多个候选时输入编号，回车取消。没有可接回的会话时返回 1，绝不新建。要单独新建，直接运行 **`codex-hud-rs`**。
 

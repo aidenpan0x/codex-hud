@@ -60,23 +60,27 @@ pub fn output(socket: &Path) -> io::Result<File> {
 
 const LABEL: &str = "Initializing status line…";
 
-// Codex 0.179 paints a full row or just the changed words above the hints.
-// Match only those exact cursor positions and style changes.
+// Match the label on the row above the hints. Codex may move straight to
+// the next row instead of resetting colors after painting the last word.
 struct Footer {
-    draws: [String; 3],
-    blank: String,
+    draws: Vec<String>,
 }
 
 impl Footer {
     fn new(rows: u16) -> Self {
         let r = rows.saturating_sub(1);
-        let full = format!("\x1b[{r};1H\x1b[39;49m  {LABEL}\x1b[39m");
-        let delta = format!("\x1b[{r};3HInitializing\x1b[{r};16Hstatus\x1b[{r};23Hline…\x1b[39m");
-        let styled = format!("\x1b[{r};3H\x1b[39;49m{LABEL}\x1b[39m");
-        Self {
-            blank: full.replace(LABEL, &" ".repeat(LABEL.chars().count())),
-            draws: [full, delta, styled],
+        let mut draws = Vec::new();
+        let delta = format!("Initializing\x1b[{r};16Hstatus\x1b[{r};23Hline…");
+        for style in ["", "\x1b[39;49m"] {
+            for start in [
+                format!("\x1b[{r};1H{style}  "),
+                format!("\x1b[{r};3H{style}"),
+            ] {
+                draws.push(format!("{start}{LABEL}"));
+                draws.push(format!("{start}{delta}"));
+            }
         }
+        Self { draws }
     }
 
     // Return the safe prefix, retaining a possible partial draw across reads.
@@ -84,13 +88,17 @@ impl Footer {
         let mut i = 0;
         while let Some(off) = bytes[i..].iter().position(|&b| b == 0x1b) {
             i += off;
-            if let Some(draw) = self
-                .draws
-                .iter()
-                .find(|s| bytes[i..].starts_with(s.as_bytes()))
-            {
-                bytes.splice(i..i + draw.len(), self.blank.bytes());
-                i += self.blank.len();
+            if let Some(draw) = self.draws.iter().find(|s| {
+                bytes[i..].starts_with(s.as_bytes())
+                    && matches!(bytes.get(i + s.len()), Some(b'\x1b' | b'\r' | b'\n'))
+            }) {
+                // Preserve cursor jumps, style and the following control sequence.
+                let mut blank = draw.clone();
+                for word in LABEL.split_whitespace() {
+                    blank = blank.replace(word, &" ".repeat(word.chars().count()));
+                }
+                bytes.splice(i..i + draw.len(), blank.bytes());
+                i += blank.len();
             } else if self
                 .draws
                 .iter()
@@ -166,12 +174,8 @@ pub async fn relay() -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_styled_footer_is_hidden_across_every_read_boundary() {
-        let footer = Footer::new(38);
-        let prose = format!("ordinary {LABEL} {}", Footer::new(12).draws[0]);
-        let text = format!("{prose} {} done", footer.draws.join(" "));
-        let expected = format!("{prose} {0} {0} {0} done", footer.blank);
+    fn filter_at_every_boundary(text: &str, expected: &str) {
+        let footer = Footer::new(46);
         for split in 0..=text.len() {
             let mut bytes = Vec::new();
             let mut out = Vec::new();
@@ -181,6 +185,34 @@ mod tests {
                 out.extend(bytes.drain(..n));
             }
             assert_eq!(out, expected.as_bytes(), "split at {split}");
+        }
+    }
+
+    #[test]
+    fn footer_can_jump_straight_to_shortcuts_without_resetting_color() {
+        let hints = "\x1b[46;3H\x1b[1m←\x1b[46;9H\x1b[22magen\x1b[46;14Hts · ? for shortcuts";
+        let delta = "\x1b[45;3HInitializing\x1b[45;16Hstatus\x1b[45;23Hline…";
+        let blank = "\x1b[45;3H            \x1b[45;16H      \x1b[45;23H     ";
+        for suffix in [hints, "\x1b[39m\x1b[49m\x1b[0m"] {
+            filter_at_every_boundary(&format!("{delta}{suffix}"), &format!("{blank}{suffix}"));
+        }
+        let prose = format!("ordinary {LABEL}\x1b[11;3H{LABEL}\x1b[39m\x1b[45;3H{LABEL} more");
+        filter_at_every_boundary(&prose, &prose);
+    }
+
+    #[test]
+    fn full_draw_keeps_styles_and_cursor_position() {
+        for prefix in [
+            "\x1b[45;1H\x1b[39;49m  ",
+            "\x1b[45;3H\x1b[39;49m",
+            "\x1b[45;3H",
+        ] {
+            for suffix in ["\x1b[39m", "\x1b[46;3H? for shortcuts"] {
+                filter_at_every_boundary(
+                    &format!("{prefix}{LABEL}{suffix}"),
+                    &format!("{prefix}{}{suffix}", " ".repeat(25)),
+                );
+            }
         }
     }
 }
