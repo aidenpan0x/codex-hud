@@ -88,7 +88,7 @@ The runtime directory defaults to `/private/tmp/codex-hud-<UID>`, where UID is y
 
 ### First frame and project sessions
 
-The panel first shows the launch directory's final component and, on macOS, memory use when enabled. The first Codex status update replaces this preview with verified thread data. If the provider fails to register within 15 seconds, the panel closes and Codex keeps running. Once registered, the provider has no deadline for its first update. Git and history data arrive in the background.
+The panel stays blank until Codex sends its first status update. If the provider fails to register within 15 seconds, the panel closes and Codex keeps running. Once registered, the provider has no deadline for its first update. Git and history data arrive in the background.
 
 Run **`codex-hud-rs here`** outside tmux. A single confirmed, detached session with a working panel reconnects directly. Choose a number for multiple candidates or press Enter to cancel. No match returns 1 and never launches Codex. Run **`codex-hud-rs`** to start a separate session.
 

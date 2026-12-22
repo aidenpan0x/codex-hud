@@ -976,39 +976,6 @@ impl Panel {
                 }))
     }
 
-    // A local preview has no thread identity or ACK. On resume the launch
-    // directory can differ from the thread, so show only its final component.
-    fn preview(cfg: &Settings, width: usize) -> Page {
-        let mut row = Row::from(Span::styled(
-            "Codex HUD",
-            style(cfg, "model").add_modifier(Modifier::BOLD),
-        ));
-        if let Some(project) = cfg
-            .startup_directory
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|name| name.to_str())
-            .and_then(|name| cfg.directory_label(name))
-        {
-            let space = width.saturating_sub(row.width() + 3);
-            if space > 0 {
-                row.push_span(" │ ");
-                row.push_span(Span::styled(
-                    fit(&project, space, true),
-                    style(cfg, "project"),
-                ));
-            }
-        }
-        let mut page = vec![row];
-        if cfg.display.full_panel
-            && cfg.display.show_memory_usage
-            && let Some((used, total)) = memory()
-        {
-            page.push(format!("RAM {used:.1} GB / {total:.0} GB").into());
-        }
-        page
-    }
-
     fn redraw<B: Backend>(
         &mut self,
         terminal: &mut Terminal<B>,
@@ -1025,8 +992,8 @@ impl Panel {
         let Some(s) = &self.current else {
             return self
                 .screen
-                .update(terminal, area, Self::preview(cfg, area.width.into()))
-                .map_err(|_| io::Error::other("panel preview failed"));
+                .update(terminal, area, Vec::new())
+                .map_err(|_| io::Error::other("panel draw failed"));
         };
         let mut all = paginate(s, (area.width, area.height), cfg, self.idle_at.is_none());
         self.tick_at =

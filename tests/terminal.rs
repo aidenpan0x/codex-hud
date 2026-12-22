@@ -350,8 +350,8 @@ while True:
         },
         "startup footer",
     );
-    // No provider has even registered, yet the lower pane is already useful.
-    assert!(f.capture("%1").contains("Codex HUD"));
+    // No provider has registered, so the lower pane should stay blank.
+    assert!(f.capture("%1").trim().is_empty());
     let upper = f.capture("%0");
     assert!(upper.contains("ordinary: Initializing status line…"));
     assert_eq!(upper.matches("Initializing status line…").count(), 1);
@@ -367,6 +367,7 @@ while True:
         },
         "resized stdout and keyboard input",
     );
+    assert!(f.capture("%1").trim().is_empty());
     t.send(b"q");
     assert_eq!(t.finish().0, 0);
     f.cleaned();
