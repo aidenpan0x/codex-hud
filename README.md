@@ -7,15 +7,20 @@ Codex HUD is a Rust launcher for the Codex CLI. It starts a private tmux session
 Here are a few sample rows from a wide terminal.
 
 ```text
-◈ Model   [GPT-Demo ◑ high]
-⑂ Project /workspace/demo
-◷ Usage   5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
-⑂ Git     git:(main* ↑1 [+33 -43]) │                    ◌ Context █░░░░░░░░░░░░░░░░░░░ 3% used (9000/300000)
-ⓘ Tokens  ↓ 79400 in │ ↑ 371 out │ 79771 total          ⓘ Cache   read 70000 │ write 0 │ other 9400 │ hit 88%
-ⓘ Session Refine the footer                             ⓘ Thread  fixture-a
+[GPT-Demo ◔ medium] /workspace/demo git:(main* ↑1 [+33 -43]) │ "Refine the footer" │ Codex v0.179.0 │ ⏱ 6m 14s │ out: 47.8 tok/s
+~metrics.rs(+31 -40) ~panel.rs(+2 -3)
+Context ██░░░░░░░░ 15% (45k/300k) │ Usage 5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
+Cache hit 96.7% │ Approx RAM ████░░░░░░ 9.1 GB / 24 GB (38%) │ Cost ~$0.86 │ Tokens 1.3M (in: 43k, cache: 1.3M, out: 10k)
+
+4 MCP calls │ ○ idle │ perm: on-request │ sandbox: workspace-write │ 2 turns
+Started: 2026-12-21 21:27 │ Last 09s ago │ Thread fixture-a
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph
 ```
 
 By default, **Usage shows quota remaining and Context shows tokens used**. The five-hour and weekly quotas appear separately. A `↻` marks the next reset. A dash (`—`) means the value is unavailable.
+
+During normal updates, the HUD writes only changed characters and styles on the visible page. An unchanged page produces no terminal output. While Git refreshes in the background, the previous result stays visible for the same thread and working directory.
 
 ## Install
 
@@ -102,22 +107,24 @@ Save this example to `$CODEX_HUD_CONFIG` or merge the fields you want into your 
 
 | Option | Effect |
 | --- | --- |
-| `panel.height` | Request a height in rows, capped at terminal rows minus 13. Omit for automatic sizing. Terminals with 16–29, 30–44, 45–59 and 60+ rows default to 3, 5, 8 and 10 HUD rows respectively |
+| `panel.height` | Request a height in rows, capped at terminal rows minus 13. Omit for automatic sizing. Terminals with 16–29, 30–44, 45–59 and 60+ rows default to 3, 5, 9 and 15 HUD rows respectively. The 9- and 15-row layouts leave a blank line before session details when space permits |
 | `display.fullPanel` | On by default. Turning it off hides thread, time, turn, tool and task details, skips history database queries and caps automatic height at 6 rows |
 | `pathLevels` | Set to 1, 2 or 3 to keep that many trailing path components |
+| `display.showMemoryUsage` | Show estimated system RAM use on macOS in the full panel. Defaults to on |
 | `display.usageValue` | `remaining` shows quota left, `percent` shows quota used |
 | `display.contextValue` | Choose `both` (default), `percent`, `tokens` or `remaining` |
 | `display.timeFormat` | `relative` (default) shows a countdown, `absolute` shows the reset time and `both` shows both |
-| `gitStatus.enabled`, `gitStatus.showFileStats` | Control Git queries and line counts respectively. Both default to on |
+| `gitStatus.enabled`, `gitStatus.showFileStats` | Control Git queries and the line counts and filenames respectively. Both default to on |
 
 The [extended example](local.example.json) enables options such as workspace headlines and worktree names that are off by default.
 
 ## Metrics and privacy
 
-- **Git** refreshes at most once every three seconds. `*` marks local changes, including untracked files. ↑ and ↓ count commits ahead of and behind the upstream branch. `[+33 -43]` means 33 lines added and 43 deleted in tracked files across the repository compared with `HEAD`, combining staged and unstaged changes. Before the first commit, only staged changes count. Untracked files, binary files and renames with unchanged content contribute no lines.
+- **Git** refreshes at most once every three seconds. `*` marks local changes, including untracked files. ↑ and ↓ count commits ahead of and behind the upstream branch. `[+33 -43]` means 33 lines added and 43 deleted in tracked files across the repository compared with `HEAD`, combining staged and unstaged changes. Before the first commit, only staged changes count. Untracked files, binary files and renames with unchanged content contribute no lines. The file row shows up to six basenames with their line counts.
 - **Usage** shows `pace` as the percentage of quota used minus the percentage of the quota window elapsed. A positive value means you're using quota faster than an even pace.
+- **Tokens** totals include input and output. With cache details enabled, `in` excludes the cached reads shown under `cache`. Counts are rounded independently.
 - **Cache** hit rate divides cache reads by total input. Output speed includes time waiting for tools. Cost and credits come from the session data supplied by Codex.
-- **History** uses read-only queries against local Codex SQLite databases for the current thread's timing, event counts, subagent count and goal status. These queries exclude message bodies, tool arguments and outputs.
+- **History** uses read-only queries against local Codex SQLite databases for the current thread's timing, CLI version, permissions, event counts, tool status, skill and MCP names, subagent count and goal status. The panel never displays message bodies, tool arguments or outputs. When names are available, the activity rows list up to eight per category.
 - **Account labels** are off by default. Enable both `showAuth` and `showAuthUser` under `display` to read the email claim from the ChatGPT ID token in `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). The label defaults to the username, limited to eight characters. With `authUserFullEmail: true` and `authUserLength: 0`, the full address will be visible in your terminal and screenshots.
 
 ## Troubleshooting

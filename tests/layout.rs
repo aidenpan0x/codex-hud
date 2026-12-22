@@ -21,8 +21,8 @@ fn view() -> View {
         clients: 1,
         width: 204,
         height: 62,
-        upper_height: 51,
-        panel_height: 10,
+        upper_height: 46,
+        panel_height: 15,
         active: true,
         zoomed: false,
         dead: false,
@@ -64,10 +64,10 @@ fn rebuild() -> Layout {
 fn height_reserves_space_for_codex_and_separator() {
     assert_eq!(
         [15, 16, 29, 30, 44, 45, 59, 60].map(|h| height(h, true, None)),
-        [0, 3, 3, 5, 5, 8, 8, 10]
+        [0, 3, 3, 5, 5, 9, 9, 15]
     );
     assert_eq!(height(62, false, None), 6);
-    assert_eq!(height(62, true, Some(15)), 15);
+    assert_eq!(height(62, true, Some(14)), 14);
     assert_eq!(height(62, false, Some(15)), 15);
     assert_eq!(height(62, false, Some(0)), 6);
     assert_eq!(height(16, true, Some(20)), 3);
@@ -122,8 +122,8 @@ fn repeated_readbacks_do_not_postpone_or_reissue_resize() {
     assert!(l.apply(Targets(&v), 110).is_empty());
     assert_eq!(l.deadline(), Some(180));
     assert!(l.apply(Tick, 179).is_empty());
-    assert_eq!(l.apply(Tick, 180), [Resize(1, 8)]);
-    v.panel_height = 8;
+    assert_eq!(l.apply(Tick, 180), [Resize(1, 9)]);
+    v.panel_height = 9;
     assert!(l.apply(Targets(&v), 190).is_empty());
     assert!(l.apply(Tick, 290).is_empty());
     assert_eq!(l.deadline(), None);
@@ -167,7 +167,7 @@ fn hidden_panels_pause_and_recheck_actual_height_on_return() {
                 }),
                 2100
             ),
-            [Resize(1, 10), Bind(1), Visibility(true)]
+            [Resize(1, 15), Bind(1), Visibility(true)]
         );
     }
 }
@@ -212,7 +212,7 @@ fn shrink_during_rebuild_cancels_old_timeout_and_allows_fresh_instance() {
     v.panel = None;
     v.height = 60;
     assert!(l.apply(Targets(&v), 1250).is_empty());
-    assert_eq!(l.apply(Tick, 1350), [Rebuild(3, 10)]);
+    assert_eq!(l.apply(Tick, 1350), [Rebuild(3, 15)]);
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn shrink_and_detach_during_rebuild_must_not_latch_a_timeout() {
     v.height = 45;
     assert!(l.apply(Targets(&v), 1300).is_empty());
     v.clients = 1;
-    assert_eq!(l.apply(Targets(&v), 1400), [Rebuild(3, 8)]);
+    assert_eq!(l.apply(Targets(&v), 1400), [Rebuild(3, 9)]);
 }
 
 #[test]

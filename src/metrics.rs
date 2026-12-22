@@ -1,7 +1,7 @@
 //! Typed HUD metrics. Only explicitly selected display values cross the socket.
 use crate::{
     codex::Status,
-    wire::{Git, History, Key, Metrics, Session, Snapshot},
+    wire::{FileChange, Git, History, Key, Metrics, Session, Snapshot, ToolResult},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OpenFlags};
@@ -51,6 +51,8 @@ pub struct Display {
     pub usage_bar_enabled: bool,
     pub show_reset_label: bool,
     pub usage_pace: bool,
+    #[serde(default = "enabled")]
+    pub show_memory_usage: bool,
     pub show_prompt_cache: bool,
     pub show_cache_hit_rate: bool,
     pub show_tools: bool,
@@ -107,6 +109,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self::parse(&Value::Null)
     }
+}
+
+fn enabled() -> bool {
+    true
 }
 
 fn choice(v: &Value, allowed: &[&str]) -> String {
@@ -226,6 +232,7 @@ impl Settings {
                 usage_bar_enabled: d["usageBarEnabled"].as_bool().unwrap_or(true),
                 show_reset_label: d["showResetLabel"].as_bool().unwrap_or(true),
                 usage_pace: d["usagePace"].as_bool().unwrap_or(true),
+                show_memory_usage: d["showMemoryUsage"].as_bool().unwrap_or(true),
                 show_prompt_cache: d["showPromptCache"].as_bool().unwrap_or(true),
                 show_cache_hit_rate: d["showCacheHitRate"].as_bool().unwrap_or(true),
                 show_tools: d["showTools"].as_bool().unwrap_or(true),
@@ -600,7 +607,7 @@ impl Collector {
         self
     }
 
-    pub fn update(&mut self, status: Status, now: u64) -> Snapshot {
+    pub fn update(&mut self, status: Status, _now: u64) -> Snapshot {
         let t = status.thread.as_ref();
         let thread = t.and_then(|t| t.id.clone()).unwrap_or_default();
         let cwd = t
@@ -615,13 +622,6 @@ impl Collector {
                 generation: self.scope.generation + 1,
             };
             self.metrics = Metrics::default();
-        }
-        if self
-            .repo
-            .started
-            .is_some_and(|at| now.saturating_sub(at) >= GIT_TTL_MS)
-        {
-            self.metrics.git = None;
         }
         if self.settings.display.show_auth {
             self.headline_version = AuthVersion::read(&self.home);
@@ -665,6 +665,8 @@ impl Collector {
     /// Run returned work off the MCP loop. A slot stays occupied until accept or cancel.
     pub fn take_jobs(&mut self, now: u64) -> Vec<Job> {
         let mut jobs = vec![];
+        // The TTL schedules a refresh. Keep the current scope's Git rows visible
+        // until accept() replaces them with the result (including failure).
         if self.settings.git_status.enabled
             && self.scope.cwd.is_absolute()
             && let Some(token) = self.repo.start(now, GIT_TTL_MS)
@@ -685,7 +687,14 @@ impl Collector {
             jobs.push(Job {
                 scope: self.scope.clone(),
                 token,
-                task: Task::History(self.home.clone()),
+                task: Task::History {
+                    home: self.home.clone(),
+                    activity: ActivitySettings {
+                        tools: self.settings.display.show_tools,
+                        skills: self.settings.display.show_skills,
+                        mcp: self.settings.display.show_mcp,
+                    },
+                },
             });
         }
         jobs
@@ -720,9 +729,21 @@ impl Drop for Collector {
 
 const GIT_TTL_MS: u64 = 3000;
 
+struct ActivitySettings {
+    tools: bool,
+    skills: bool,
+    mcp: bool,
+}
+
 enum Task {
-    Git { path: PathBuf, stats: bool },
-    History(PathBuf),
+    Git {
+        path: PathBuf,
+        stats: bool,
+    },
+    History {
+        home: PathBuf,
+        activity: ActivitySettings,
+    },
 }
 enum Data {
     Git(Option<Box<Git>>),
@@ -758,9 +779,12 @@ impl Job {
             Task::Git { path, stats } => {
                 Data::Git(git_status(&path, &self.scope.cwd, &budget, stats).map(Box::new))
             }
-            Task::History(home) => {
-                Data::History(Box::new(history(&home, &self.scope.thread, &budget)))
-            }
+            Task::History { home, activity } => Data::History(Box::new(history(
+                &home,
+                &self.scope.thread,
+                &budget,
+                activity,
+            ))),
         };
         Enrichment {
             scope: self.scope,
@@ -859,33 +883,55 @@ fn git_status(git: &Path, cwd: &Path, budget: &Budget, stats: bool) -> Option<Gi
         ];
         // A slow diff must not discard the branch or its upstream status.
         if let Some(bytes) = git_output(git, cwd, budget, &args)
-            && let Some((added, removed)) = parse_numstat(&bytes)
+            && let Some((added, removed, files, more)) = parse_numstat(&bytes)
         {
             g.insertions = Some(added);
             g.deletions = Some(removed);
+            g.files = files;
+            g.more_files = more;
         }
     }
     Some(g)
 }
 
-fn parse_numstat(data: &[u8]) -> Option<(u64, u64)> {
+fn parse_numstat(data: &[u8]) -> Option<(u64, u64, Vec<FileChange>, u64)> {
+    let mut files = Vec::new();
+    let mut more = 0;
     let (mut added, mut removed) = (0u64, 0u64);
     let mut records = data.split(|b| *b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         let mut fields = record.splitn(3, |b| *b == b'\t');
         let (plus, minus) = (fields.next()?, fields.next()?);
         // In --numstat -z a rename has an empty path followed by two NUL-separated paths.
-        if fields.next()?.is_empty() {
+        let mut path = fields.next()?;
+        if path.is_empty() {
             records.next()?;
-            records.next()?;
+            path = records.next()?;
         }
         if plus == b"-" && minus == b"-" {
             continue; // Binary files have no line counts.
         }
-        added = added.checked_add(std::str::from_utf8(plus).ok()?.parse().ok()?)?;
-        removed = removed.checked_add(std::str::from_utf8(minus).ok()?.parse().ok()?)?;
+        let plus = std::str::from_utf8(plus).ok()?.parse().ok()?;
+        let minus = std::str::from_utf8(minus).ok()?.parse().ok()?;
+        added = added.checked_add(plus)?;
+        removed = removed.checked_add(minus)?;
+        if plus == 0 && minus == 0 {
+            continue;
+        }
+        // Keep the socket payload bounded even for large repository-wide diffs.
+        if files.len() == 6 {
+            more += 1;
+        } else if let Some(name) = label(&String::from_utf8_lossy(
+            path.rsplit(|b| *b == b'/').next()?,
+        )) {
+            files.push(FileChange {
+                name,
+                added: plus,
+                removed: minus,
+            });
+        }
     }
-    Some((added, removed))
+    Some((added, removed, files, more))
 }
 
 fn parse_git(data: &[u8]) -> Option<Git> {
@@ -929,7 +975,7 @@ fn database(path: &Path, budget: &Budget) -> Option<Connection> {
     Some(db)
 }
 
-fn history(home: &Path, id: &str, budget: &Budget) -> History {
+fn history(home: &Path, id: &str, budget: &Budget, settings: ActivitySettings) -> History {
     let mut h = History::default();
     if let Some(db) = database(&home.join("state_5.sqlite"), budget) {
         h.started_at = db
@@ -937,6 +983,15 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
                 r.get(0)
             })
             .ok();
+        let field = |sql: &str| {
+            db.query_row(sql, [id], |r| r.get::<_, String>(0))
+                .ok()
+                .as_deref()
+                .and_then(label)
+        };
+        h.cli_version = field("SELECT cli_version FROM threads WHERE id=?");
+        h.approval = field("SELECT approval_mode FROM threads WHERE id=?");
+        h.sandbox = field("SELECT json_extract(sandbox_policy,'$.type') FROM threads WHERE id=?");
         h.agents = db
             .query_row(
                 "SELECT (SELECT count(*) FROM thread_spawn_edges WHERE parent_thread_id=?1)
@@ -983,6 +1038,10 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
                     Ok(())
                 },
             );
+            // Older databases may only have event counts.
+            if settings.tools || settings.mcp || settings.skills {
+                let _ = activity(&db, id, &mut h, settings);
+            }
         }
     }
     if let Some(db) = database(&home.join("goals_1.sqlite"), budget) {
@@ -1011,4 +1070,67 @@ fn history(home: &Path, id: &str, budget: &Budget) -> History {
             .ok();
     }
     h
+}
+
+// Only project status and public identifiers. Never send tool inputs, outputs or
+// message bodies to the panel. Unknown status is kept separate from success.
+fn activity(
+    db: &Connection,
+    id: &str,
+    h: &mut History,
+    settings: ActivitySettings,
+) -> rusqlite::Result<()> {
+    let mut query = db.prepare(
+        "SELECT item_type,
+            CASE item_type WHEN 'mcpToolCall' THEN json_extract(item_json,'$.server')
+                           WHEN 'skillInvocation' THEN json_extract(item_json,'$.name')
+                           ELSE CASE json_extract(item_json,'$.status')
+                               WHEN 'completed' THEN 'completed' WHEN 'inProgress' THEN 'inProgress'
+                               WHEN 'failed' THEN 'failed' WHEN 'declined' THEN 'failed'
+                               ELSE 'unknown' END END AS detail,
+            count(*)
+         FROM thread_items WHERE thread_id=?1 AND (
+            (?2 AND item_type IN ('commandExecution','fileChange','dynamicToolCall','webSearch'))
+            OR (?3 AND item_type='skillInvocation') OR (?4 AND item_type='mcpToolCall'))
+         GROUP BY item_type, detail ORDER BY count(*) DESC, item_type, detail",
+    )?;
+    let mut rows = query.query(rusqlite::params![
+        id,
+        settings.tools,
+        settings.skills,
+        settings.mcp
+    ])?;
+    let (mut tools, mut skills, mut mcps) = (vec![], vec![], vec![]);
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let detail = row.get::<_, String>(1).ok().as_deref().and_then(label);
+        let tool = match kind.as_str() {
+            "commandExecution" => "run_command",
+            "fileChange" => "edit_file",
+            "webSearch" => "web_search",
+            "dynamicToolCall" => "dynamic",
+            _ => {
+                let names = if kind == "skillInvocation" {
+                    &mut skills
+                } else {
+                    &mut mcps
+                };
+                if names.len() < 8
+                    && let Some(name) = detail
+                {
+                    names.push(name);
+                }
+                continue;
+            }
+        };
+        tools.push(ToolResult {
+            tool: tool.into(),
+            status: detail.unwrap_or_else(|| "unknown".into()),
+            count: row.get(2)?,
+        });
+    }
+    h.tool_results = tools;
+    h.skill_names = skills;
+    h.mcp_names = mcps;
+    Ok(())
 }

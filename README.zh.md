@@ -7,15 +7,20 @@ Codex HUD 是用 Rust 编写的 Codex CLI 启动器。它创建独立的 tmux �
 以下是宽屏下的部分示例数据。
 
 ```text
-◈ Model   [GPT-Demo ◑ high]
-⑂ Project /workspace/demo
-◷ Usage   5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
-⑂ Git     git:(main* ↑1 [+33 -43]) │                    ◌ Context █░░░░░░░░░░░░░░░░░░░ 3% used (9000/300000)
-ⓘ Tokens  ↓ 79400 in │ ↑ 371 out │ 79771 total          ⓘ Cache   read 70000 │ write 0 │ other 9400 │ hit 88%
-ⓘ Session Refine the footer                             ⓘ Thread  fixture-a
+[GPT-Demo ◔ medium] /workspace/demo git:(main* ↑1 [+33 -43]) │ "Refine the footer" │ Codex v0.179.0 │ ⏱ 6m 14s │ out: 47.8 tok/s
+~metrics.rs(+31 -40) ~panel.rs(+2 -3)
+Context ██░░░░░░░░ 15% (45k/300k) │ Usage 5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
+Cache hit 96.7% │ Approx RAM ████░░░░░░ 9.1 GB / 24 GB (38%) │ Cost ~$0.86 │ Tokens 1.3M (in: 43k, cache: 1.3M, out: 10k)
+
+4 MCP calls │ ○ idle │ perm: on-request │ sandbox: workspace-write │ 2 turns
+Started: 2026-12-21 21:27 │ Last 09s ago │ Thread fixture-a
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph
 ```
 
 默认情况下，**Usage 显示剩余额度，Context 显示已用上下文**。5 小时额度与周额度分别显示。重置时间前会出现 `↻`，缺失的数据用 `—` 表示。
+
+日常更新只写入当前页上有变化的字符和样式。画面不变时，HUD 不向终端写入内容。同一线程、同一目录下，后台查询 Git 时会保留上一次的结果，直到查询结束。
 
 ## 安装
 
@@ -102,22 +107,24 @@ mkdir -p "$HOME/.config/codex-hud"
 
 | 选项 | 效果 |
 | --- | --- |
-| `panel.height` | 指定底栏行数，最多为终端行数减 13。省略时自动调整。终端为 16–29、30–44、45–59、60 行及以上时，默认分别显示 3、5、8、10 行 |
+| `panel.height` | 指定底栏行数，最多为终端行数减 13。省略时自动调整。终端为 16–29、30–44、45–59、60 行及以上时，默认分别显示 3、5、9、15 行。9 行和 15 行的自动布局在空间足够时会在会话信息前留一行空白 |
 | `display.fullPanel` | 默认开启。关闭后省略线程、时间、轮次、工具和任务详情，跳过历史数据库查询，自动高度最多 6 行 |
 | `pathLevels` | 设为 1 到 3 时只显示路径末尾相应层数 |
+| `display.showMemoryUsage` | 在 macOS 完整面板显示系统内存估算值，默认开启 |
 | `display.usageValue` | `remaining` 显示剩余比例，`percent` 显示已用比例 |
 | `display.contextValue` | 支持 `both`（默认）、`percent`、`tokens`、`remaining` |
 | `display.timeFormat` | `relative`（默认）显示重置倒计时，`absolute` 显示重置时间，`both` 同时显示两者 |
-| `gitStatus.enabled`、`gitStatus.showFileStats` | 分别控制 Git 查询和增删行数，默认均开启 |
+| `gitStatus.enabled`、`gitStatus.showFileStats` | 分别控制 Git 查询和增删行数及文件名，默认均开启 |
 
 [扩展示例](local.example.json)开启了工作区标题和工作树名称，这两项默认关闭。
 
 ## 指标与隐私
 
-- **Git** 每 3 秒最多刷新一次。`*` 表示有本地变化，包括未跟踪文件。↑ 和 ↓ 分别表示相对上游领先和落后的提交数。`[+33 -43]` 表示整个仓库的已跟踪文件相对 `HEAD` 新增 33 行、删除 43 行，包含暂存和未暂存的变化。首次提交前只统计暂存内容。未跟踪文件、二进制文件和内容不变的重命名不计入行数。
+- **Git** 每 3 秒最多刷新一次。`*` 表示有本地变化，包括未跟踪文件。↑ 和 ↓ 分别表示相对上游领先和落后的提交数。`[+33 -43]` 表示整个仓库的已跟踪文件相对 `HEAD` 新增 33 行、删除 43 行，包含暂存和未暂存的变化。首次提交前只统计暂存内容。未跟踪文件、二进制文件和内容不变的重命名不计入行数。文件明细最多列出 6 个文件的名称和增删行数。
 - **Usage** 中的 `pace` 是已用额度百分比减去当前额度周期已过的时间百分比。正值表示消耗快于均匀使用的进度。
+- **Tokens** 总量为输入与输出之和。开启缓存明细时，`in` 扣除已在 `cache` 中列出的缓存读取量。各项分别取整。
 - **Cache** 命中率为缓存读取量除以总输入量。输出速度包含等待工具的时间。费用和积分来自 Codex 提供的会话数据。
-- **历史统计** 来自本机 Codex SQLite 数据库。HUD 按当前线程只读查询时间、事件计数、子代理数量和目标状态，查询不读取消息正文、工具参数或输出。
+- **历史统计** 来自本机 Codex SQLite 数据库。HUD 按当前线程只读查询时间、CLI 版本、权限、事件计数、工具状态、技能和 MCP 名称、子代理数量及目标状态。面板不显示消息正文、工具参数或输出。技能和 MCP 各列出最多 8 个名称。
 - **账号标签** 默认关闭。在 `display` 中同时开启 `showAuth` 和 `showAuthUser` 后，HUD 会尝试从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）中的 ChatGPT 身份令牌读取邮箱。默认只显示用户名，最多 8 个字符。`authUserFullEmail: true` 与 `authUserLength: 0` 会显示完整邮箱，分享终端或截图时请留意。
 
 ## 排查问题

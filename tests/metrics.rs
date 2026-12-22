@@ -354,6 +354,22 @@ fn git_line_counts_compare_the_worktree_to_head() {
     let g = collect_git(&nested);
     assert_eq!((g.insertions, g.deletions), (Some(33), Some(43)));
     assert_eq!(g.untracked, Some(1));
+    assert_eq!(
+        g.files
+            .iter()
+            .map(|f| (f.name.as_str(), f.added, f.removed))
+            .collect::<Vec<_>>(),
+        [("new", 33, 0), ("old", 0, 43)]
+    );
+    for i in 0..8 {
+        fs::write(nested.join(format!("extra-{i}")), "x\n").unwrap();
+    }
+    git(&["add", "nested"]);
+    let g = collect_git(&nested);
+    assert_eq!(g.files.len(), 6);
+    assert_eq!(g.more_files, 4);
+    assert_eq!(g.insertions, Some(41));
+    assert!(g.files.iter().all(|file| !file.name.contains('/')));
 }
 
 #[test]
@@ -370,13 +386,14 @@ fn git_line_counts_skip_pure_renames_without_losing_other_changes() {
     git(&["mv", "old", "new\tname\n"]);
     let g = collect_git(dir);
     assert_eq!((g.insertions, g.deletions), (Some(0), Some(0)));
+    assert!(g.files.is_empty());
     fs::write(dir.join("other"), "first\nsecond\n").unwrap();
     let g = collect_git(dir);
     assert_eq!((g.insertions, g.deletions), (Some(1), Some(0)));
 }
 
 #[test]
-fn git_cache_expires_at_three_seconds_and_stalled_git_is_killed() {
+fn git_refresh_keeps_previous_data_until_completion_and_kills_stalled_git() {
     let home = tempdir().unwrap();
     let dir = home.path();
     let mut settings = Settings::default();
@@ -400,14 +417,15 @@ fn git_cache_expires_at_three_seconds_and_stalled_git_is_killed() {
     assert_eq!(g.ahead, Some(3));
     assert_eq!(g.untracked, Some(1));
     assert!(
-        !String::from_utf8(Frame::Snapshot(s).encode().unwrap())
+        !String::from_utf8(Frame::Snapshot(s.clone()).encode().unwrap())
             .unwrap()
             .contains("SECRET_CANARY")
     );
     assert!(c.take_jobs(2999).is_empty());
-    assert!(c.update(state("A", dir), 3000).metrics.git.is_none());
+    assert_eq!(c.update(state("A", dir), 3000).metrics.git, s.metrics.git);
     fs::write(&git, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
     let j = c.take_jobs(3000).pop().unwrap();
+    assert_eq!(c.update(state("A", dir), 3100).metrics.git, s.metrics.git);
     let start = Instant::now();
     assert!(c.accept(j.run()));
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -519,4 +537,66 @@ fn diagnostics_and_retained_exit_are_private() {
         serde_json::from_str::<serde_json::Value>(&exit).unwrap(),
         json!({"code":0,"id":store.id()})
     );
+}
+
+#[test]
+fn activity_only_exports_selected_metadata_for_this_thread() {
+    let home = tempdir().unwrap();
+    let dir = home.path();
+    Connection::open(dir.join("state_5.sqlite")).unwrap().execute_batch(
+        r#"CREATE TABLE threads(id,created_at,cli_version,approval_mode,sandbox_policy);
+           INSERT INTO threads VALUES('A',10,'0.179.0','on-request','{"type":"workspace-write","roots":["SECRET_CANARY"]}');"#
+    ).unwrap();
+    Connection::open(dir.join("thread_history_1.sqlite"))
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TABLE thread_turns(thread_id);
+           INSERT INTO thread_turns VALUES('A');
+           CREATE TABLE thread_items(thread_id,item_type,item_json);
+           INSERT INTO thread_items VALUES
+           ('A','commandExecution','{"status":"completed","command":"SECRET_CANARY"}'),
+           ('A','commandExecution','{"status":"completed","aggregatedOutput":"SECRET_CANARY"}'),
+           ('A','commandExecution','{"status":"failed"}'),
+           ('A','fileChange','{"status":"inProgress"}'),
+           ('A','skillInvocation','{"name":"review"}'),
+           ('A','mcpToolCall','{"server":"codegraph","arguments":"SECRET_CANARY"}'),
+           ('A','mcpToolCall','{"server":"codegraph","result":"SECRET_CANARY"}'),
+           ('B','skillInvocation','{"name":"SECRET_CANARY"}'),
+           ('A','userMessage','not a tool');"#,
+        )
+        .unwrap();
+    for enabled in [true, false] {
+        let mut cfg = Settings::default();
+        cfg.git_status.enabled = false;
+        cfg.display.show_mcp = enabled;
+        cfg.display.show_tools = enabled;
+        let mut collector = Collector::new(cfg, dir.into());
+        collector.update(state("A", dir), 0);
+        for job in collector.take_jobs(0) {
+            assert!(collector.accept(job.run()));
+        }
+        let snapshot = collector.latest().unwrap();
+        let h = snapshot.metrics.history.as_deref().unwrap();
+        assert_eq!(h.cli_version.as_deref(), Some("0.179.0"));
+        assert_eq!(h.approval.as_deref(), Some("on-request"));
+        assert_eq!(h.sandbox.as_deref(), Some("workspace-write"));
+        assert_eq!(h.skill_names, ["review"]);
+        if enabled {
+            assert_eq!(h.mcp_names, ["codegraph"]);
+            assert_eq!(h.tool_results.len(), 3);
+            assert_eq!(h.tool_results[0].count, 2);
+            assert_eq!(h.tool_results[0].status, "completed");
+            assert!(
+                h.tool_results
+                    .iter()
+                    .any(|r| r.tool == "edit_file" && r.status == "inProgress")
+            );
+        } else {
+            assert!(h.mcp_names.is_empty() && h.tool_results.is_empty());
+        }
+        let frame = Frame::Snapshot(snapshot);
+        let data = frame.encode().unwrap();
+        assert_eq!(Decoder::default().push(&data).unwrap(), [frame]);
+        assert!(!String::from_utf8(data).unwrap().contains("SECRET_CANARY"));
+    }
 }

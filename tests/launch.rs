@@ -219,7 +219,14 @@ async fn exercise_panel(lose_provider: bool) -> anyhow::Result<()> {
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    let binding = || tmux(&["list-keys", "-T", "root", "F8"]);
+    // tmux 3.7b can return empty output for a single-key lookup.
+    let binding = || {
+        tmux(&["list-keys"])
+            .lines()
+            .find(|line| line.split_whitespace().skip(2).take(2).eq(["root", "F8"]))
+            .unwrap_or_default()
+            .to_owned()
+    };
     expect(&mut provider, Control::Visibility(true)).await;
     assert!(binding().contains(r.panel.as_ref().unwrap()));
     pty.master.resize(size(15))?;

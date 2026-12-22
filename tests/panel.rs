@@ -1,7 +1,10 @@
 use codex_hud_rs::{
     metrics::{Collector, Settings},
     panel::{pages, run_panel_io},
-    wire::{Control, Decoder, Frame, Key, Metrics, Session, Snapshot},
+    wire::{
+        Control, Decoder, FileChange, Frame, Git, History, Key, Metrics, Session, Snapshot,
+        ToolResult,
+    },
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use futures_util::stream;
@@ -135,11 +138,11 @@ fn priorities_colors_units_and_display_settings() {
     cfg.colors.insert("context".into(), "#abcd01".into());
     let first = pages(&s, (140, 3), &cfg);
     let first = &first[0];
-    for (row, name) in first.iter().zip(["Model", "Usage", "Context"]) {
-        assert!(row.to_string().contains(name));
-    }
+    assert!(first[0].to_string().starts_with("[测👩‍💻e\u{301} ◑ high]"));
+    assert!(first[1].to_string().starts_with("Context "));
+    assert!(first[1].to_string().contains(" │ Usage "));
     assert!(
-        first[2]
+        first[1]
             .spans
             .iter()
             .any(|sp| sp.style.fg == Some(Color::Rgb(171, 205, 1)))
@@ -150,20 +153,17 @@ fn priorities_colors_units_and_display_settings() {
     for part in [
         "测👩‍💻e\u{301}",
         "high",
-        "Project",
+        "/目录/",
         "Weekly",
         "3%",
         "0% left",
         "81% left",
         "█",
         "░",
-        "Git",
         "Tokens",
         "Cache",
         "88%",
-        "Time",
-        "Tools",
-        "Session",
+        "Thread t",
         "Cost",
     ] {
         assert!(text.contains(part), "missing {part}\n{text}");
@@ -178,6 +178,7 @@ fn priorities_colors_units_and_display_settings() {
     d.show_model = false;
     d.show_effort_level = false;
     d.show_context_bar = false;
+    d.show_memory_usage = false;
     d.usage_bar_enabled = false;
     d.show_tools = false;
     d.show_prompt_cache = false;
@@ -187,9 +188,7 @@ fn priorities_colors_units_and_display_settings() {
     for part in ["100% used", "97%", "Weekly —", "↻", ":", "88%"] {
         assert!(text.contains(part), "missing {part}\n{text}");
     }
-    for part in [
-        "█", "░", "Model", "Git", "Session", "Tools", " read ", "high",
-    ] {
+    for part in ["█", "░", "RAM", "[测", "git:(", " read ", "high"] {
         assert!(!text.contains(part), "{text}");
     }
 }
@@ -290,9 +289,9 @@ async fn panel_text(width: u16, before: usize, change: bool, idle: u64, after: u
 async fn idle_single_row_keeps_metrics_readable_across_f8() {
     let n = pages(&sample(), (24, 1), &Settings::default()).len();
     for (steps, value) in [
-        (1, "0% left"),
-        (2, "81% left"),
-        (3, "3% used"),
+        (1, "3% used"),
+        (2, "0% left"),
+        (3, "81% left"),
         (n, "05:00:00"),
     ] {
         let text = panel_text(24, 0, false, 15, steps).await;
@@ -320,6 +319,78 @@ async fn graphemes_fit_and_ack_after_draw() {
             assert!(text.contains("测👩‍💻e\u{301}"), "{text}");
         }
     }
+}
+
+#[tokio::test]
+async fn panel_acks_unchanged_frames_silently_and_writes_only_changed_cells() {
+    use std::{cell::RefCell, rc::Rc};
+    #[derive(Default, Clone)]
+    struct Output(Rc<RefCell<Vec<u8>>>);
+    impl io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = Output::default();
+    let mut term = Terminal::with_options(
+        CrosstermBackend::new(output.clone()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, 160, 10)),
+        },
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let (control, mut boss) = UnixStream::pair().unwrap();
+    let mut cfg = Settings::default();
+    cfg.display.show_memory_usage = false;
+    let run = run_panel_io(control, path.clone(), cfg, &mut term, stream::pending());
+    let driver = async move {
+        assert_eq!(
+            read(&mut boss).await,
+            Frame::Control {
+                message: Control::Ready
+            }
+        );
+        let mut peer = UnixStream::connect(path).await.unwrap();
+        let mut s = sample();
+        let mut screen = vt100::Parser::new(10, 160, 0);
+        for seq in 1..=3 {
+            s.key.seq = seq;
+            s.collected_at = format!("2026-12-19T05:00:0{seq}Z");
+            if seq == 3 {
+                s.metrics.cache_hit_pct = Some(89);
+            }
+            send(&mut peer, s.clone()).await;
+            assert_eq!(read(&mut peer).await, Frame::Ack(s.key.clone()));
+            let bytes = output.0.take();
+            screen.process(&bytes);
+            let data = String::from_utf8(bytes).unwrap();
+            match seq {
+                1 => assert!(screen.screen().contents().contains("Cache hit 88%")),
+                2 => assert!(data.is_empty(), "{data:?}"),
+                _ => {
+                    assert!(screen.screen().contents().contains("Cache hit 89%"));
+                    assert!(
+                        !data.contains("\x1b[?25l") && !data.contains("\x1b[2J"),
+                        "{data:?}"
+                    );
+                    // Replay just this update on a blank display. Only the
+                    // final digit of the percentage should have been sent.
+                    let mut delta = vt100::Parser::new(10, 160, 0);
+                    delta.process(data.as_bytes());
+                    assert_eq!(delta.screen().contents().trim(), "9", "{data:?}");
+                }
+            }
+        }
+        drop(boss);
+    };
+    let (result, ()) = tokio::join!(run, driver);
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -374,7 +445,7 @@ async fn failed_draw_has_no_ack() {
 }
 
 #[test]
-fn git_line_summary_separates_inline_context_only() {
+fn git_line_summary_is_between_project_and_quoted_title() {
     let mut s = sample();
     let mut cfg = Settings::default();
     s.metrics.git = Some(Box::new(codex_hud_rs::wire::Git {
@@ -386,12 +457,15 @@ fn git_line_summary_separates_inline_context_only() {
         deletions: Some(43),
         ..Default::default()
     }));
+    let session = s.metrics.session.as_mut().unwrap();
+    session.project = Some("/workspace/demo".into());
+    session.name = Some("Refine the footer".into());
     let wide = lines(&s, (204, 10), &cfg);
-    assert!(
-        wide.iter()
-            .any(|row| row.contains("git:(main* ↑1 [+33 -43]) │ ") && row.contains("Context"))
-    );
-    let split = lines(&s, (55, 10), &cfg);
+    assert!(wide.iter().any(|row| {
+        row.contains(r#"] /workspace/demo git:(main* ↑1 [+33 -43]) │ "Refine the footer""#)
+            && !row.contains("Context")
+    }));
+    let split = lines(&s, (40, 10), &cfg);
     assert!(
         split
             .iter()
@@ -448,14 +522,61 @@ fn short_pane_puts_context_before_low_priority_detail() {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        for key in ["Model", "5h", "Weekly", "Context"] {
+        for key in ["◑ high]", "5h", "Weekly", "Context"] {
             assert!(text.contains(key), "{text}");
         }
         if height == 5 {
-            for key in ["Git", "Tokens"] {
+            for key in ["/目录/", "Cache hit"] {
                 assert!(text.contains(key), "{text}");
             }
         }
+    }
+}
+
+#[test]
+fn long_file_lists_leave_room_for_meters_and_keep_diff_counts() {
+    let mut s = sample();
+    s.metrics.git = Some(Box::new(Git {
+        branch: Some("main".into()),
+        files: (0..6)
+            .map(|i| FileChange {
+                name: format!("{}-{i}.rs", "项目".repeat(20)),
+                added: 123,
+                removed: 40,
+            })
+            .collect(),
+        ..Default::default()
+    }));
+    s.metrics.history = Some(Box::new(History {
+        turns: Some(1),
+        mcp: Some(1),
+        ..Default::default()
+    }));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
+    s.metrics.usage_5h_reset_at = Some(now + 3600);
+    s.metrics.usage_week_reset_at = Some(now + 86400);
+    let mut cfg = Settings::default();
+    cfg.display.time_format = "both".into();
+    cfg.display.show_clock_seconds = true;
+    for width in [36, 48, 60, 80] {
+        let pages = pages(&s, (width, 8), &cfg);
+        let first = pages[0]
+            .iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>();
+        for label in ["Context", "5h", "Weekly"] {
+            let row = first.iter().find(|row| row.contains(label)).unwrap();
+            assert!(!row.contains('…'), "{width}: {row}");
+        }
+        let text = pages
+            .into_iter()
+            .flatten()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text.matches(".rs(+123 -40)").count(), 6, "{text}");
+        assert!(text.contains("1 turn") && !text.contains("1 turns"));
+        assert!(text.contains("1 MCP call") && !text.contains("1 MCP calls"));
     }
 }
 
@@ -466,5 +587,153 @@ fn narrow_full_context_keeps_unit() {
     for w in 27..=29 {
         let text = lines(&s, (w, 1), &Settings::default()).join("\n");
         assert!(text.contains("100% used"), "{w}: {text}");
+    }
+}
+
+#[test]
+fn expanded_layout_matches_project_meters_and_activity_order() {
+    let mut cfg = Settings::default();
+    cfg.display.show_auth = true;
+    cfg.display.show_auth_user = true;
+    let mut s = sample();
+    let m = &mut s.metrics;
+    m.usage_5h_left_pct = None;
+    m.usage_week_left_pct = None;
+    m.context_used_pct = Some(15);
+    m.session = Some(Box::new(Session {
+        model: Some("GPT-Demo".into()),
+        effort: Some("medium".into()),
+        project: Some("/workspace/demo".into()),
+        name: Some("Refine the footer".into()),
+        headline: Some("Workspace".into()),
+        account_label: Some("demo".into()),
+        input_tokens: Some(1_300_000),
+        cache_read_tokens: Some(1_257_100),
+        output_tokens: Some(9560),
+        context_tokens: Some(69000),
+        context_window: Some(1_000_000),
+        cost_usd: Some(serde_json::Number::from_f64(0.856).unwrap()),
+        ..Default::default()
+    }));
+    m.git = Some(Box::new(Git {
+        branch: Some("main".into()),
+        modified: Some(2),
+        insertions: Some(847),
+        deletions: Some(31),
+        files: vec![
+            FileChange {
+                name: "metrics.rs".into(),
+                added: 646,
+                removed: 30,
+            },
+            FileChange {
+                name: "panel.rs".into(),
+                added: 201,
+                removed: 1,
+            },
+        ],
+        ..Default::default()
+    }));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
+    m.history = Some(Box::new(History {
+        started_at: Some(now - 374),
+        finished_at: Some(now - 9),
+        turns: Some(2),
+        elapsed_ms: Some(200000),
+        cli_version: Some("0.179.0".into()),
+        approval: Some("on-request".into()),
+        sandbox: Some("workspace-write".into()),
+        tool_results: vec![
+            ToolResult {
+                tool: "run_command".into(),
+                status: "completed".into(),
+                count: 7,
+            },
+            ToolResult {
+                tool: "edit_file".into(),
+                status: "failed".into(),
+                count: 2,
+            },
+        ],
+        mcp: Some(4),
+        mcp_names: vec!["codegraph".into()],
+        skills: Some(2),
+        skill_names: vec!["review".into(), "verify".into()],
+        ..Default::default()
+    }));
+    let rows = lines(&s, (185, 8), &cfg);
+    let text = rows.join("\n");
+    assert!(!text.contains("F8 "), "{text}");
+    assert!(rows[0].starts_with(r#"[GPT-Demo ◔ medium] /workspace/demo git:(main* [+847 -31]) │ "Refine the footer" │ Codex v0.179.0 │ ⏱ 6m "#));
+    assert!(rows[0].ends_with("s │ out: 47.8 tok/s │ Workspace · demo"));
+    assert_eq!(rows[1], "~metrics.rs(+646 -30) ~panel.rs(+201 -1)");
+    assert_eq!(rows[2], "Context ██░░░░░░░░ 15% (69k/1.0M) │ Usage —");
+    assert!(rows[3].starts_with("Cache hit 96.7% │ "));
+    #[cfg(target_os = "macos")]
+    assert!(rows[3].contains(" │ Approx RAM "));
+    assert!(rows[3].ends_with(" │ Cost ~$0.86 │ Tokens 1.3M (in: 43k, cache: 1.3M, out: 10k)"));
+    assert!(text.contains("○ idle │ perm: on-request │ sandbox: workspace-write"));
+    assert!(text.contains("Started: ") && text.contains(" │ Last "));
+    assert_eq!(rows[6], "─".repeat(185));
+    assert_eq!(
+        rows[7],
+        "✓ run_command ×7 │ ✗ edit_file ×2 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph"
+    );
+    for height in [9, 15] {
+        let spaced = lines(&s, (185, height), &cfg);
+        assert_eq!(spaced.len(), 9);
+        assert!(spaced[4].is_empty());
+        assert!(spaced[5].contains("○ idle"));
+        assert_eq!(spaced[8], rows[7]);
+    }
+    let mut manual = cfg.clone();
+    manual.panel_height = Some(9);
+    assert_eq!(lines(&s, (185, 9), &manual).len(), 8);
+
+    let tight = lines(&s, (185, 7), &cfg);
+    assert_eq!(tight.len(), 7);
+    assert_eq!(tight[6], rows[7]);
+
+    let medium = lines(&s, (128, 14), &cfg);
+    assert!(medium[0].ends_with("\"Refine the footer\""));
+    assert!(medium[1].starts_with("Codex v0.179.0 │ ⏱ "));
+    assert!(medium[1].ends_with(" │ Workspace · demo"));
+    for width in [32, 48, 80, 100, 130, 185] {
+        let rows = lines(&s, (width, 40), &cfg);
+        for row in &rows {
+            assert!(row.width() <= usize::from(width), "{width}: {row}");
+            assert!(
+                !row.starts_with('│') && !row.ends_with('│'),
+                "{width}: {row}"
+            );
+        }
+        let text = rows.join("\n");
+        for part in [
+            "in: 43k",
+            "cache: 1.3M",
+            "out: 10k",
+            "review",
+            "verify",
+            "codegraph",
+        ] {
+            assert!(text.contains(part), "{width}: {text}");
+        }
+    }
+    cfg.git_status.show_file_stats = false;
+    cfg.display.show_mcp = false;
+    cfg.display.show_skills = false;
+    cfg.display.show_tools = false;
+    cfg.display.show_auth_user = false;
+    let text = lines(&s, (185, 14), &cfg).join("\n");
+    for hidden in [
+        "─",
+        "~metrics.rs",
+        "[+847",
+        "Skills",
+        "MCP",
+        "run_command",
+        "Workspace ·",
+    ] {
+        assert!(!text.contains(hidden), "{text}");
     }
 }

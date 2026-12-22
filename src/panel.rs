@@ -1,7 +1,7 @@
 //! Ratatui lower pane. Only a successfully displayed snapshot gets an ACK.
 use crate::{
     metrics::{Display, Settings},
-    wire::{Channel, Control, Decoder, Frame, Role, Snapshot},
+    wire::{Channel, Control, Decoder, Frame, History, Role, Session, Snapshot},
 };
 use crossterm::{
     event::{Event, EventStream, KeyCode, KeyEventKind},
@@ -11,9 +11,11 @@ use futures_util::{Stream, StreamExt};
 use ratatui::{
     Terminal,
     backend::{Backend, CrosstermBackend},
+    buffer::Buffer,
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::Widget,
 };
 use std::{future::pending, io, path::PathBuf, time::Duration};
 use time::{OffsetDateTime, UtcOffset};
@@ -49,12 +51,25 @@ fn percent(n: Option<u8>, unit: &str) -> String {
     number(n.map(|n| format!("{n}% {unit}")))
 }
 
+fn count(n: u64, unit: &str) -> String {
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+fn tokens(n: Option<u64>) -> String {
+    number(n.map(|n| match n {
+        0..1000 => n.to_string(),
+        1000..1_000_000 => format!("{}k", (n + 500) / 1000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }))
+}
+
 fn duration(s: u64) -> String {
+    // A rolling seconds/minutes field must not shift the rest of its row.
     match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m", s / 60),
-        3600..86400 => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
-        _ => format!("{}d{}h", s / 86400, s % 86400 / 3600),
+        0..60 => format!("{s:02}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        3600..86400 => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d {:02}h", s / 86400, s % 86400 / 3600),
     }
 }
 
@@ -70,7 +85,7 @@ fn clock(at: u64, d: &Display, date: bool) -> String {
         .and_then(|offset| t.checked_to_offset(offset))
         .unwrap_or(t);
     let mut text = if date {
-        format!("{:02}/{:02} ", t.month() as u8, t.day())
+        format!("{} ", t.date())
     } else {
         String::new()
     };
@@ -160,6 +175,42 @@ fn wrap(row: Row, width: usize) -> Page {
     rows
 }
 
+// Estimate system memory in GiB. Keep one host port for the panel lifetime.
+#[cfg(target_os = "macos")]
+fn memory() -> Option<(f64, f64)> {
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: HOST_VM_INFO64 writes at most the supplied count of integer slots
+    // into its matching zero-initialized C struct. sysconf takes no pointers.
+    unsafe {
+        #[allow(deprecated)] // libc still provides this Mach binding on macOS.
+        let host = *HOST.get_or_init(|| libc::mach_host_self());
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let result = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            std::ptr::from_mut(&mut stats).cast(),
+            &mut count,
+        );
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let size = libc::sysconf(libc::_SC_PAGESIZE);
+        if result != libc::KERN_SUCCESS || pages <= 0 || size <= 0 {
+            return None;
+        }
+        let scale = size as f64 / 1073741824.0;
+        let used = i64::from(stats.internal_page_count)
+            + i64::from(stats.wire_count)
+            + i64::from(stats.compressor_page_count)
+            - i64::from(stats.purgeable_count);
+        Some((used.clamp(0, pages) as f64 * scale, pages as f64 * scale))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memory() -> Option<(f64, f64)> {
+    None
+}
+
 struct Layout<'a> {
     cfg: &'a Settings,
     width: usize,
@@ -167,50 +218,32 @@ struct Layout<'a> {
     rows: Page,
 }
 impl Layout<'_> {
-    fn field(&self, label: &str, value: impl Into<Row>) -> Row {
-        let mut row = value.into();
-        let prefix = if self.width >= 22 {
-            format!("{label:<10}")
-        } else if self.width > label.width() + 3 {
-            format!("{label} ")
-        } else {
-            String::new()
-        };
-        if !prefix.is_empty() {
-            row.spans
-                .insert(0, Span::styled(prefix, style(self.cfg, "label")));
-        }
-        row
+    fn push(&mut self, row: impl Into<Row>) {
+        let mut row = row.into();
+        clip(&mut row, self.width);
+        self.rows.push(row);
     }
 
-    // Keep related columns together on wide panes, then split before paginating.
-    fn group(&mut self, fields: Vec<Row>) {
-        if fields.is_empty() {
-            return;
+    // Wrap at field boundaries. A separator always belongs between two fields.
+    fn append(&mut self, line: &mut Row, sep: &'static str, field: impl Into<Row>) {
+        let field = field.into();
+        if !line.spans.is_empty() {
+            if line.width() + sep.width() + field.width() > self.width {
+                self.push(std::mem::take(line));
+            } else {
+                line.push_span(Span::styled(sep, style(self.cfg, "label")));
+            }
         }
-        let cell = self.width / fields.len();
-        let need = fields.iter().map(Row::width).sum::<usize>() + 2 * (fields.len() - 1);
-        if fields.len() > 1 && need <= self.width {
-            let aligned = fields.iter().all(|f| f.width() + 2 <= cell);
-            let gap = 2 + (self.width - need) / (fields.len() - 1);
-            let mut line = Line::default();
-            for (i, f) in fields.into_iter().enumerate() {
-                if i > 0 {
-                    let pad = if aligned {
-                        i * cell - line.width()
-                    } else {
-                        gap
-                    };
-                    line.push_span(" ".repeat(pad));
-                }
-                line.spans.extend(f.spans);
-            }
-            self.rows.push(line);
-        } else {
-            for mut f in fields {
-                clip(&mut f, self.width);
-                self.rows.push(f);
-            }
+        line.spans.extend(field.spans);
+    }
+
+    fn group(&mut self, fields: impl IntoIterator<Item = String>) {
+        let mut line = Row::default();
+        for field in fields {
+            self.append(&mut line, " │ ", field);
+        }
+        if !line.spans.is_empty() {
+            self.push(line);
         }
     }
 
@@ -221,10 +254,21 @@ impl Layout<'_> {
         fill("barFilled", full) + &fill("barEmpty", size - full) + " "
     }
 
-    fn usage(&mut self, s: &Snapshot) {
+    fn meters(&mut self, s: &Snapshot) {
         let m = &s.metrics;
         let d = &self.cfg.display;
+        let mut context = self.context(s);
         if !d.show_usage {
+            self.push(context);
+            return;
+        }
+        if m.usage_5h_left_pct.is_none()
+            && m.usage_week_left_pct.is_none()
+            && m.usage_5h_reset_at.is_none()
+            && m.usage_week_reset_at.is_none()
+        {
+            self.append(&mut context, " │ ", "Usage —");
+            self.push(context);
             return;
         }
         let pair = |bars: bool, pace: bool| {
@@ -259,19 +303,32 @@ impl Layout<'_> {
                         remain
                     });
                     let absolute = clock(at, d, window > 86400);
-                    let time = match d.time_format.as_str() {
-                        "absolute" => absolute,
-                        "both" | "elapsedAndAbsolute" => format!("{relative} ({absolute})"),
-                        _ => relative,
+                    let prefix = if d.show_reset_label { " ↻ " } else { " " };
+                    let time = if d.time_format == "absolute" {
+                        &absolute
+                    } else {
+                        &relative
                     };
-                    suffix += if d.show_reset_label { " ↻ " } else { " " };
-                    suffix += &time;
+                    // Drop optional detail as a unit, never halfway through a time.
+                    let available = self.width.saturating_sub(value.width());
+                    if prefix.width() + time.width() <= available {
+                        suffix += prefix;
+                        suffix += time;
+                        if matches!(d.time_format.as_str(), "both" | "elapsedAndAbsolute")
+                            && suffix.width() + absolute.width() + 3 <= available
+                        {
+                            suffix += &format!(" ({absolute})");
+                        }
+                    }
                     if pace
                         && d.usage_pace
                         && let Some(p) = used
                     {
                         let expected = 100 * (window.saturating_sub(remain)) / window;
-                        suffix += &format!(" {:+}% pace", i64::from(p) - expected as i64);
+                        let pace = format!(" {:+}% pace", i64::from(p) - expected as i64);
+                        if suffix.width() + pace.width() <= available {
+                            suffix += &pace;
+                        }
                     }
                 }
                 let bar = self.bar(p, 10);
@@ -300,22 +357,24 @@ impl Layout<'_> {
         };
         for (bars, pace) in [(true, true), (false, true), (false, false)] {
             let (five, week) = pair(bars, pace);
-            let mut row = self.field("◷ Usage", five);
-            if row.width() + 3 + week.width() <= self.width {
+            let mut row = Line::from(Span::styled("Usage ", style(self.cfg, "label")));
+            if row.width() + five.width() + 3 + week.width() <= self.width {
+                row.spans.extend(five.spans);
                 row.push_span(Span::styled(" │ ", style(self.cfg, "label")));
                 row.spans.extend(week.spans);
-                self.rows.push(row);
+                self.append(&mut context, " │ ", row);
+                self.push(context);
                 return;
             }
         }
         let (five, week) = pair(true, true);
-        for item in [five, week] {
-            let row = if item.width() + 10 <= self.width {
-                self.field("◷ Usage", item)
-            } else {
-                item
-            };
-            self.group(vec![row]);
+        self.push(context);
+        for mut item in [five, week] {
+            if item.width() + 6 <= self.width {
+                item.spans
+                    .insert(0, Span::styled("Usage ", style(self.cfg, "label")));
+            }
+            self.push(item);
         }
     }
 
@@ -323,20 +382,24 @@ impl Layout<'_> {
         let d = &self.cfg.display;
         let m = &s.metrics;
         let session = m.session.as_deref();
-        let tokens = format!(
-            "{}/{}",
-            number(session.and_then(|v| v.context_tokens)),
-            number(session.and_then(|v| v.context_window))
-        );
         let used = m.context_used_pct;
+        let current = session.and_then(|v| v.context_tokens);
+        let window = session.and_then(|v| v.context_window);
         let value = match d.context_value.as_str() {
             "remaining" => percent(used.map(|p| 100u8.saturating_sub(p)), "left"),
             "percent" => percent(used, "used"),
-            "tokens" => format!("{tokens} tokens"),
-            _ => format!("{} ({tokens})", percent(used, "used")),
+            "tokens" => format!("{}/{} tokens", number(current), number(window)),
+            _ if current.is_none() && window.is_none() => percent(used, "used"),
+            _ if self.width < 21 => percent(used, "used"),
+            _ => format!(
+                "{} ({}/{})",
+                number(used.map(|p| format!("{p}%"))),
+                tokens(current),
+                tokens(window)
+            ),
         };
-        let bar = self.bar(used, 20);
-        let value = if d.show_context_bar && bar.width() + value.width() + 10 <= self.width {
+        let bar = self.bar(used, 10);
+        let value = if d.show_context_bar && bar.width() + value.width() + 8 <= self.width {
             bar + &value
         } else {
             value
@@ -347,10 +410,13 @@ impl Layout<'_> {
             _ => "context",
         };
         let amount = Span::styled(value, style(self.cfg, key));
-        if self.width < 21 || amount.width() + 10 > self.width {
+        if amount.width() + 8 > self.width {
             Line::from(amount)
         } else {
-            self.field("◌ Context", amount)
+            Line::from(vec![
+                Span::styled("Context ", style(self.cfg, "label")),
+                amount,
+            ])
         }
     }
 
@@ -361,7 +427,7 @@ impl Layout<'_> {
             return vec![];
         }
         let Some(g) = s.metrics.git.as_deref() else {
-            return vec![self.field("⑂ Git", "—")];
+            return vec![];
         };
         let mut branch = g.branch.clone().unwrap_or_else(|| "—".into());
         let key = if opts.protected_branches.contains(&branch) {
@@ -373,7 +439,7 @@ impl Layout<'_> {
         if opts.show_dirty && counts.into_iter().flatten().any(|n| n > 0) {
             branch.push('*');
         }
-        let mut row = self.field("⑂ Git", Span::styled("git:(", style(cfg, "git")));
+        let mut row = Line::from(Span::styled("git:(", style(cfg, "git")));
         row.push_span(Span::styled(branch, style(cfg, key)));
         if opts.show_ahead_behind {
             if let Some(n @ 1..) = g.ahead {
@@ -412,223 +478,363 @@ impl Layout<'_> {
         }
     }
 
-    fn details(&mut self, s: &Snapshot, project: Vec<Row>) {
-        let m = &s.metrics;
+    fn header(&mut self, s: &Snapshot, session: &Session, h: &History) {
+        let cfg = self.cfg;
+        let d = &cfg.display;
+        let mut line = Row::default();
+        if d.show_model {
+            let model = number(session.model.as_ref());
+            let effort = session
+                .effort
+                .as_deref()
+                .filter(|_| d.show_effort_level)
+                .map(|e| {
+                    let symbol = match e {
+                        "low" | "minimal" => "○",
+                        "medium" => "◔",
+                        "high" => "◑",
+                        "xhigh" | "extra" => "◕",
+                        "max" => "●",
+                        _ => return format!(" {e}"),
+                    };
+                    format!(" {symbol} {e}")
+                })
+                .unwrap_or_default();
+            line.push_span(Span::styled(
+                format!("[{model}{effort}]"),
+                style(cfg, "model").add_modifier(Modifier::BOLD),
+            ));
+        }
+        if d.show_project
+            && let Some(path) = &session.project
+        {
+            let path = fit(path, self.width, true);
+            self.append(&mut line, " ", Span::styled(path, style(cfg, "project")));
+        }
+        for git in self.git(s) {
+            self.append(&mut line, " ", git);
+        }
+        if d.show_session_name
+            && let Some(name) = &session.name
+        {
+            self.append(
+                &mut line,
+                " │ ",
+                format!("\"{}\"", fit(name, self.width.saturating_sub(2), false)),
+            );
+        }
+        let mut details = Vec::<Row>::new();
+        if d.full_panel {
+            if let Some(version) = &h.cli_version {
+                details.push(format!("Codex v{}", version.trim_start_matches('v')).into());
+            }
+            if d.show_duration
+                && let Some(start) = h.started_at
+            {
+                details.push(format!("⏱ {}", duration(self.now.saturating_sub(start))).into());
+            }
+            if d.show_speed
+                && let Some(speed) = s.metrics.output_per_second(self.now * 1000)
+            {
+                details.push(format!("out: {speed:.1} tok/s").into());
+            }
+        }
+        if d.show_auth {
+            let mut auth = vec![];
+            if let Some(t) = &session.headline {
+                auth.push(t.as_str());
+            }
+            if d.show_auth_user
+                && let Some(t) = &session.account_label
+            {
+                auth.push(t);
+            }
+            if !auth.is_empty() {
+                details.push(Span::styled(auth.join(" · "), style(cfg, "project")).into());
+            }
+        }
+        // Move the whole session summary down before wrapping individual fields.
+        let extra: usize = details.iter().map(|field| 3 + field.width()).sum();
+        if !line.spans.is_empty() && line.width() + extra > self.width {
+            self.push(std::mem::take(&mut line));
+        }
+        for field in details {
+            self.append(&mut line, " │ ", field);
+        }
+        if !line.spans.is_empty() {
+            self.push(line);
+        }
+        if cfg.git_status.enabled
+            && cfg.git_status.show_file_stats
+            && let Some(git) = &s.metrics.git
+        {
+            let mut files = Row::default();
+            for file in &git.files {
+                let diff = format!("(+{} -{})", file.added, file.removed);
+                let name = fit(
+                    &file.name,
+                    self.width.saturating_sub(1 + diff.width()),
+                    true,
+                );
+                let text = format!("~{name}{diff}");
+                self.append(&mut files, " ", Span::styled(text, style(cfg, "gitBranch")));
+            }
+            if git.more_files > 0 {
+                self.append(&mut files, " ", format!("+{} more", git.more_files));
+            }
+            if !files.spans.is_empty() {
+                self.push(files);
+            }
+        }
+    }
+
+    fn resources(&mut self, s: &Snapshot, session: &Session) {
         let d = &self.cfg.display;
-        let empty = Default::default();
-        let session = m.session.as_deref().unwrap_or(&empty);
-        let unknown = Default::default();
-        let h = m.history.as_deref().unwrap_or(&unknown);
-        let mut tokens = vec![];
+        let mut fields = vec![];
+        if d.show_cache_hit_rate {
+            let hit = match (session.cache_read_tokens, session.input_tokens) {
+                (Some(r), Some(n)) if n > 0 && r <= n => {
+                    format!("{:.1}%", r as f64 * 100.0 / n as f64)
+                }
+                _ => number(s.metrics.cache_hit_pct.map(|n| format!("{n}%"))),
+            };
+            fields.push(format!("Cache hit {hit}"));
+        }
+        if d.show_prompt_cache {
+            if !d.show_session_tokens
+                && let Some(n) = session.cache_read_tokens
+            {
+                fields.push(format!("Cache read {}", tokens(Some(n))));
+            }
+            if let Some(n @ 1..) = session.cache_write_tokens {
+                fields.push(format!("Cache write {}", tokens(Some(n))));
+            }
+            if let Some(n @ 1..) = session.other_input_tokens
+                && !d.show_session_tokens
+            {
+                fields.push(format!("Other input {}", tokens(Some(n))));
+            }
+        }
+        if d.full_panel
+            && d.show_memory_usage
+            && let Some((used, total)) = memory()
+        {
+            let pct = (100.0 * used / total).round() as u8;
+            let bar = self.bar(Some(pct), 10);
+            let value = format!("{used:.1} GB / {total:.0} GB ({pct}%)");
+            if 11 + bar.width() + value.width() <= self.width {
+                fields.push(format!("Approx RAM {bar}{value}"));
+            } else if 11 + value.width() <= self.width {
+                fields.push(format!("Approx RAM {value}"));
+            } else {
+                fields.push(format!("RAM {pct}%"));
+            }
+        }
+        if d.show_cost {
+            fields.push(format!(
+                "Cost {}",
+                number(
+                    session
+                        .cost_usd
+                        .as_ref()
+                        .and_then(|v| v.as_f64())
+                        .map(|v| format!("~${v:.2}"))
+                )
+            ));
+            if let Some(credits) = &session.credits {
+                fields.push(format!("Credits {credits}"));
+            }
+        }
         if d.show_session_tokens {
             let total = session
                 .input_tokens
                 .and_then(|n| n.checked_add(session.output_tokens?));
-            tokens.push(self.field(
-                "ⓘ Tokens",
-                format!(
-                    "↓ {} in │ ↑ {} out │ {} total",
-                    number(session.input_tokens),
-                    number(session.output_tokens),
-                    number(total)
-                ),
-            ));
+            let cached = session.cache_read_tokens.filter(|_| d.show_prompt_cache);
+            let input = session
+                .input_tokens
+                .and_then(|n| n.checked_sub(cached.unwrap_or(0)));
+            let mut parts = vec![format!("in: {}", tokens(input))];
+            if cached.is_some() {
+                parts.push(format!("cache: {}", tokens(cached)));
+            }
+            parts.push(format!("out: {}", tokens(session.output_tokens)));
+            let total = format!("Tokens {}", tokens(total));
+            let summary = format!("{total} ({})", parts.join(", "));
+            if summary.width() <= self.width {
+                fields.push(summary);
+            } else {
+                fields.push(total);
+                fields.extend(parts);
+            }
         }
-        let mut cache = vec![];
-        if d.show_prompt_cache {
-            cache.push(format!(
-                "read {} │ write {} │ other {}",
-                number(session.cache_read_tokens),
-                number(session.cache_write_tokens),
-                number(session.other_input_tokens)
-            ));
-        }
-        if d.show_cache_hit_rate {
-            cache.push(format!(
-                "hit {}",
-                number(m.cache_hit_pct.map(|n| format!("{n}%")))
-            ));
-        }
-        if !cache.is_empty() {
-            tokens.push(self.field("ⓘ Cache", cache.join(" │ ")));
-        }
-        self.group(tokens);
-        self.group(project);
-        let mut session_fields = vec![];
-        if d.show_session_name {
-            session_fields.push(self.field("ⓘ Session", number(session.name.as_ref())));
-        }
-        if d.full_panel {
-            session_fields.push(self.field("ⓘ Thread", s.thread.clone()));
-        }
-        self.group(session_fields);
+        self.group(fields);
+    }
 
-        if d.full_panel {
-            let mut times = vec![];
-            if d.show_session_start_date {
-                times.push(number(h.started_at.map(|at| clock(at, d, true))));
-            }
-            if d.show_duration {
-                times.push(format!(
-                    "age {}",
-                    number(h.started_at.map(|at| duration(self.now.saturating_sub(at))))
-                ));
-            }
-            if d.show_last_response_at {
-                times.push(format!(
-                    "last {}",
-                    number(h.finished_at.map(|at| clock(at, d, false)))
-                ));
-            }
-            let mut timing = vec![];
-            if !times.is_empty() {
-                timing.push(self.field("ⓘ Time", times.join(" │ ")));
-            }
-            let mut turns = vec![format!("{} turns", number(h.turns))];
-            if d.show_duration {
-                turns.push(format!(
-                    "active {}",
-                    number(h.elapsed_ms.map(|ms| duration(ms / 1000)))
-                ));
-            }
-            if d.show_speed {
-                turns.push(format!(
-                    "avg {} out/s",
-                    number(
-                        m.output_per_second(self.now * 1000)
-                            .map(|v| format!("{v:.1}"))
-                    )
-                ));
-            }
-            if d.show_compactions {
-                turns.push(format!("compactions {}", number(h.compactions)));
-            }
-            timing.push(self.field("ⓘ Turns", turns.join(" │ ")));
-            self.group(timing);
-
-            let mut tools = vec![];
-            if d.show_tools {
-                tools.push(self.field(
-                    "ⓘ Tools",
-                    format!(
-                        "shell {} │ edits {} │ search {} │ other {}",
-                        number(h.shell),
-                        number(h.edits),
-                        number(h.searches),
-                        number(h.dynamic)
-                    ),
-                ));
-            }
-            if d.show_agents {
-                tools.push(self.field("ⓘ Agents", format!("spawned {}", number(h.agents))));
-            }
-            if d.show_mcp {
-                tools.push(self.field("ⓘ MCP", format!("calls {}", number(h.mcp))));
-            }
-            if d.show_skills {
-                tools.push(self.field("ⓘ Skills", format!("invocations {}", number(h.skills))));
-            }
-            self.group(tools);
+    fn session_info(&mut self, s: &Snapshot, h: &History) {
+        let d = &self.cfg.display;
+        let mut status = vec![];
+        if d.show_mcp
+            && let Some(calls) = h.mcp
+        {
+            status.push(count(calls, "MCP call"));
         }
-        let mut bottom = vec![];
-        if d.full_panel && d.show_todos {
-            let mut tasks = format!("plans {}", number(h.plans));
+        if h.active_since.is_some() {
+            status.push("◐ active".into());
+        } else if h.turns.is_some() {
+            status.push("○ idle".into());
+        }
+        if let Some(mode) = &h.approval {
+            status.push(format!("perm: {mode}"));
+        }
+        if let Some(mode) = &h.sandbox {
+            status.push(format!("sandbox: {mode}"));
+        }
+        if let Some(n) = h.turns {
+            status.push(count(n, "turn"));
+        }
+        if d.show_compactions
+            && let Some(n @ 1..) = h.compactions
+        {
+            status.push(count(n, "compaction"));
+        }
+        if d.show_agents
+            && let Some(n @ 1..) = h.agents
+        {
+            status.push(count(n, "agent"));
+        }
+        if d.show_todos {
+            if let Some(n @ 1..) = h.plans {
+                status.push(count(n, "plan"));
+            }
             if h.goal_status.is_some() || h.goal_tokens.is_some() || h.goal_budget.is_some() {
-                tasks += &format!(
-                    " │ {} {}/{}",
+                status.push(format!(
+                    "Goal {} {}/{}",
                     number(h.goal_status.as_ref()),
                     number(h.goal_tokens),
                     number(h.goal_budget)
-                );
+                ));
             }
-            bottom.push(self.field("ⓘ Tasks", tasks));
         }
-        if d.show_cost {
-            bottom.push(self.field(
-                "ⓘ Cost",
-                format!(
-                    "USD {} │ credits {}",
-                    number(session.cost_usd.as_ref()),
-                    number(session.credits.as_ref())
-                ),
+        self.group(status);
+        let mut times = vec![];
+        if d.show_session_start_date
+            && let Some(at) = h.started_at
+        {
+            times.push(format!("Started: {}", clock(at, d, true)));
+        }
+        if d.show_last_response_at
+            && let Some(at) = h.finished_at
+        {
+            times.push(format!(
+                "Last {} ago",
+                duration(self.now.saturating_sub(at))
             ));
         }
-        self.group(bottom);
+        times.push(format!("Thread {}", s.thread));
+        self.group(times);
     }
 
-    fn build(mut self, s: &Snapshot, height: usize) -> Page {
-        let cfg = self.cfg;
-        let d = &cfg.display;
-        let session = s.metrics.session.as_deref();
-        if d.show_model {
-            let model = number(session.and_then(|v| v.model.as_ref()));
-            let effort = session
-                .and_then(|v| v.effort.as_deref())
-                .filter(|_| d.show_effort_level)
-                .map(|e| format!(" ◑ {e}"))
-                .unwrap_or_default();
-            self.group(vec![self.field(
-                "◈ Model",
-                Span::styled(
-                    format!("[{model}{effort}]"),
-                    style(cfg, "model").add_modifier(Modifier::BOLD),
-                ),
-            )]);
-        }
-        let mut project = vec![];
-        let mut auth = vec![];
-        if let Some(v) = session
-            && d.show_auth
-        {
-            if let Some(t) = &v.headline {
-                auth.push(t.as_str());
+    fn activity(&mut self, h: &History) {
+        let d = &self.cfg.display;
+        let mut tools = Row::default();
+        if d.show_tools {
+            for result in &h.tool_results {
+                let (icon, color) = match result.status.as_str() {
+                    "completed" | "success" => ("✓ ", "usage"),
+                    "failed" | "declined" | "error" => ("✗ ", "critical"),
+                    "inProgress" => ("◐ ", "warning"),
+                    _ => ("", "label"),
+                };
+                self.append(
+                    &mut tools,
+                    " │ ",
+                    Span::styled(
+                        format!("{icon}{} ×{}", result.tool, result.count),
+                        style(self.cfg, color),
+                    ),
+                );
             }
-            if d.show_auth_user
-                && let Some(t) = &v.account_label
-            {
-                auth.push(t.as_str());
-            }
-        }
-        if d.show_project || !auth.is_empty() {
-            let mut text = auth.join(" │ ");
-            if d.show_project {
-                if !text.is_empty() {
-                    text.insert_str(0, " │ ");
+            if h.tool_results.is_empty() {
+                for (name, count) in [
+                    ("run_command", h.shell),
+                    ("edit_file", h.edits),
+                    ("web_search", h.searches),
+                    ("dynamic", h.dynamic),
+                ] {
+                    if let Some(n @ 1..) = count {
+                        self.append(&mut tools, " │ ", format!("{name} ×{n}"));
+                    }
                 }
-                let path = number(session.and_then(|v| v.project.as_ref()));
-                let budget = self
-                    .width
-                    .saturating_sub(self.field("⑂ Project", "").width() + text.width());
-                text.insert_str(0, &fit(&path, budget, true));
             }
-            project.push(self.field("⑂ Project", Span::styled(text, style(cfg, "project"))));
         }
-        let tall = height >= 6;
-        if tall {
-            self.group(std::mem::take(&mut project));
+        for (show, label, count, names) in [
+            (d.show_skills, "Skills", h.skills, &h.skill_names),
+            (d.show_mcp, "MCPs", h.mcp, &h.mcp_names),
+        ] {
+            if !show {
+                continue;
+            }
+            if !names.is_empty() {
+                let title = format!("✓ {label} ({}):", names.len());
+                let summary = format!("{title} {}", names.join(", "));
+                if summary.width() <= self.width {
+                    self.append(&mut tools, " │ ", summary);
+                } else {
+                    self.append(&mut tools, " │ ", title);
+                    for (i, name) in names.iter().enumerate() {
+                        self.append(&mut tools, if i == 0 { " " } else { ", " }, name.clone());
+                    }
+                }
+            } else if let Some(n @ 1..) = count {
+                self.append(&mut tools, " │ ", format!("{label} ({n})"));
+            }
         }
-        self.usage(s);
-        let mut git = self.git(s);
-        if tall && git.len() <= 1 {
-            let context = self.context(s);
-            if let Some(row) = git.first_mut()
-                && s.metrics.git.is_some()
-                && row.width() + 4 + context.width() <= self.width
+        if !tools.spans.is_empty() {
+            self.push(tools);
+        }
+    }
+
+    fn build(mut self, s: &Snapshot, height: usize, footer_rows: usize) -> Page {
+        let d = &self.cfg.display;
+        let empty = Session::default();
+        let session = s.metrics.session.as_deref().unwrap_or(&empty);
+        let history = History::default();
+        let h = s.metrics.history.as_deref().unwrap_or(&history);
+        self.header(s, session, h);
+        let header = self.rows.len();
+        self.meters(s);
+        // Long paths and file lists must not push the meters off page one.
+        if header > 1 && (height < 6 || self.rows.len() > height) {
+            self.rows[1..].rotate_left(header - 1);
+        }
+        self.resources(s, session);
+        if d.full_panel {
+            let session_start = self.rows.len();
+            self.session_info(s, h);
+            let start = self.rows.len();
+            self.activity(h);
+            // A divider should never occupy the last row or create a page.
+            if self.rows.len() > start
+                && start % height + 1 < height
+                && !self.rows.len().is_multiple_of(height)
             {
-                row.push_span(Span::styled(" │", style(cfg, "label")));
+                self.rows.insert(
+                    start,
+                    Line::from(Span::styled(
+                        "─".repeat(self.width),
+                        style(self.cfg, "label"),
+                    )),
+                );
             }
-            git.push(context);
-            self.group(git);
-        } else {
-            self.group(vec![self.context(s)]);
-            for row in git {
-                self.group(vec![row]);
+            // Use the extra whole row for spacing only if everything fits.
+            if self.cfg.panel_height.unwrap_or(0) == 0
+                && height >= 9
+                && self.rows.len() > session_start
+                && self.rows.len() + footer_rows < height
+            {
+                self.rows.insert(session_start, Line::default());
             }
         }
-        if !tall && height < 5 {
-            self.group(std::mem::take(&mut project));
-        }
-        self.details(s, project);
         self.rows
     }
 }
@@ -640,6 +846,9 @@ pub fn pages(snapshot: &Snapshot, size: (u16, u16), settings: &Settings) -> Vec<
 fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bool) -> Vec<Page> {
     let (width, height) = (usize::from(size.0.max(1)), usize::from(size.1.max(1)));
     let now = OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
+    // The full UTC stamp and pager need 30 columns. When they would take
+    // more than half the pane, keep the metrics intact and page the time.
+    let separate = idle && width < 60;
     let build = |width| {
         Layout {
             cfg: settings,
@@ -647,12 +856,9 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
             now,
             rows: vec![],
         }
-        .build(snapshot, height)
+        .build(snapshot, height, usize::from(separate))
     };
     let mut rows = build(width);
-    // The full UTC stamp and pager need 30 columns. When they would take
-    // more than half the pane, keep the metrics intact and page the time.
-    let separate = idle && width < 60;
     let reserve = if width >= 24 {
         9
     } else if width >= 7 {
@@ -714,11 +920,66 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
         .collect()
 }
 
+/// Retain the visible lines and their terminal cells. Even an empty draw on
+/// Crossterm writes style resets, so skip the backend entirely for empty diffs.
+#[derive(Default)]
+struct Screen {
+    area: Rect,
+    rows: Vec<(Row, Buffer)>,
+}
+
+impl Screen {
+    fn update<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        area: Rect,
+        mut page: Page,
+    ) -> Result<(), B::Error> {
+        if self.area.is_empty() {
+            terminal.hide_cursor()?;
+        }
+        if self.area != area {
+            // Ratatui clears the viewport on a real resize.
+            self.area = area;
+            self.rows = area
+                .rows()
+                .map(|r| (Row::default(), Buffer::empty(r)))
+                .collect();
+        }
+
+        // Missing rows on a shorter page must erase the previous text.
+        page.resize_with(self.rows.len(), Row::default);
+        let mut changes = Vec::new();
+        for (i, line) in page.into_iter().enumerate() {
+            let (old, cells) = &self.rows[i];
+            if *old != line {
+                let mut next = Buffer::empty(cells.area);
+                (&line).render(cells.area, &mut next);
+                changes.push((i, line, next));
+            }
+        }
+        let mut updates = changes
+            .iter()
+            .flat_map(|(i, _, next)| self.rows[*i].1.diff_iter(next))
+            .peekable();
+        if updates.peek().is_some() {
+            let backend = terminal.backend_mut();
+            backend.draw(updates)?;
+            backend.flush()?;
+        }
+        for (i, line, cells) in changes {
+            self.rows[i] = (line, cells);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Panel {
     current: Option<Snapshot>,
     page: usize,
     idle_at: Option<Instant>,
+    screen: Screen,
 }
 
 impl Panel {
@@ -731,27 +992,21 @@ impl Panel {
         let Some(s) = &self.current else {
             return Ok(());
         };
-        let mut painted = false;
         terminal
-            .draw(|frame| {
-                let area = frame.area();
-                if area.is_empty() {
-                    return;
-                }
-                let mut all = paginate(s, (area.width, area.height), cfg, self.idle_at.is_none());
-                self.page = self.page.min(all.len() - 1);
-                if next {
-                    self.page = (self.page + 1) % all.len();
-                }
-                let page = all.swap_remove(self.page);
-                frame.render_widget(Paragraph::new(page), area);
-                painted = true;
-            })
-            .map_err(|_| io::Error::other("panel draw failed"))?;
-        if !painted {
+            .autoresize()
+            .map_err(|_| io::Error::other("panel resize failed"))?;
+        let area = terminal.get_frame().area();
+        if area.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(())
+        let mut all = paginate(s, (area.width, area.height), cfg, self.idle_at.is_none());
+        self.page = self.page.min(all.len() - 1);
+        if next {
+            self.page = (self.page + 1) % all.len();
+        }
+        self.screen
+            .update(terminal, area, all.swap_remove(self.page))
+            .map_err(|_| io::Error::other("panel draw failed"))
     }
 }
 
@@ -893,6 +1148,36 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
+    fn ticking_values_keep_the_following_fields_in_place() {
+        for (before, after) in [
+            (9, 10),
+            (69, 70),
+            (119, 120),
+            (4140, 4200),
+            (118800, 122400),
+        ] {
+            assert_eq!(
+                duration(before).width(),
+                duration(after).width(),
+                "{before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn shorter_page_erases_wide_glyphs_and_missing_rows() {
+        let mut term = Terminal::new(TestBackend::new(12, 3)).unwrap();
+        let area = term.get_frame().area();
+        let mut screen = Screen::default();
+        screen
+            .update(&mut term, area, vec!["工具 100%".into(), "old".into()])
+            .unwrap();
+        screen.update(&mut term, area, vec!["X".into()]).unwrap();
+        term.backend()
+            .assert_buffer_lines(["X           ", "            ", "            "]);
+    }
+
+    #[test]
     fn resize_clamps_the_page_to_the_new_range() {
         let s = Snapshot {
             thread: "probe".into(),
@@ -915,7 +1200,7 @@ mod tests {
             panel.redraw(&mut term, &cfg, true).unwrap();
         }
         assert_eq!(panel.page, 5);
-        term.backend_mut().resize(204, 5);
+        term.backend_mut().resize(204, 3);
         panel.redraw(&mut term, &cfg, false).unwrap();
         assert_eq!(panel.page, 1);
         term.backend_mut().resize(204, 10);

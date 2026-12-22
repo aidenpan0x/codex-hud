@@ -21,12 +21,13 @@ pub enum LayoutEvent<'a> {
 }
 
 pub fn height(h: u16, full: bool, manual: Option<u16>) -> u16 {
+    // tmux uses whole rows. Round the 8% increase for 3, 5, 8 and 14 rows.
     let auto = match h {
         0..=15 => return 0,
         16..=29 => 3,
         30..=44 => 5,
-        45..=59 => 8,
-        _ => 10,
+        45..=59 => 9,
+        _ => 15,
     };
     manual
         .filter(|&n| n != 0)

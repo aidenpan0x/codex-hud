@@ -356,11 +356,16 @@ fn terminal_contract() -> Result<()> {
         ])
         .status()?;
     ensure!(status.success());
-    let binding = ["list-keys", "-T", "root", "F8"];
-    assert!(tmux(&original, &binding).contains("sentinel"));
+    // tmux 3.7b can return empty output for a single-key lookup.
+    let sentinel_bound = || {
+        tmux(&original, &["list-keys"]).lines().any(|line| {
+            line.split_whitespace().skip(2).take(2).eq(["root", "F8"]) && line.contains("sentinel")
+        })
+    };
+    assert!(sentinel_bound());
     let mut first = a.shell("source \"$HUD_INIT\" && codex")?;
     let pid = a.ready(&mut first);
-    assert_eq!(a.show("#{pane_height}"), "51");
+    assert_eq!(a.show("#{pane_height}"), "46");
     let mut peer = Peer::new(&a)?;
     let summary = peer.read();
     assert!(
@@ -421,14 +426,14 @@ fn terminal_contract() -> Result<()> {
     );
     assert_eq!(fs::read(a.file("input"))?, paste);
     for (rows, height) in [
-        (59, 8),
-        (45, 8),
+        (59, 9),
+        (45, 9),
         (44, 5),
         (30, 5),
         (29, 3),
         (16, 3),
         (15, 0),
-        (62, 10),
+        (62, 15),
     ] {
         first.master.resize(size(rows))?;
         wait(
@@ -533,7 +538,11 @@ fn terminal_contract() -> Result<()> {
             "original supervisor",
         );
     }
-    ensure!(supervisor.status.success(), "supervisor lookup failed");
+    ensure!(
+        supervisor.status.success(),
+        "supervisor lookup failed: {}",
+        String::from_utf8_lossy(&supervisor.stderr)
+    );
     let pid = std::str::from_utf8(&supervisor.stdout)?
         .trim()
         .parse::<i32>()?;
@@ -551,7 +560,7 @@ fn terminal_contract() -> Result<()> {
     second.send(b"\x03");
     assert_eq!(second.finish().0, 42);
     b.cleaned();
-    assert!(tmux(&original, &binding).contains("sentinel"));
+    assert!(sentinel_bound());
     tmux(&original, &["kill-server"]);
     Ok(())
 }
@@ -702,14 +711,14 @@ screen_reader_detection_done = true
     // /clear starts a fresh statusline provider while the old one is still
     // connected. The new thread must appear before the next user message.
     fn hud_thread(panel: &str) -> Option<&str> {
-        panel.split_once("ⓘ Thread")?.1.split_whitespace().next()
+        panel.split_once("Thread")?.1.split_whitespace().next()
     }
     for command in ["/clear", "/clear", "/new"] {
         answer_turn(&listener, &mut t)?;
         wait(
             || {
                 t.drain();
-                f.capture("%1").contains("80014/258400")
+                f.capture("%1").contains("80k/258k")
             },
             "nonzero context before switching threads",
         );
@@ -723,7 +732,7 @@ screen_reader_detection_done = true
                 t.drain();
                 let panel = f.capture("%1");
                 hud_thread(&panel).is_some_and(|id| id != previous)
-                    && panel.contains(" 0% used (—/272000)")
+                    && panel.contains(" 0% (—/272k)")
                     && !f.capture("%0").contains("Context")
             },
             "new HUD thread and reset context before another turn",

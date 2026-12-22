@@ -146,11 +146,39 @@ pub struct Git {
     pub insertions: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileChange>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_files: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChange {
+    pub name: String,
+    pub added: u64,
+    pub removed: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_results: Vec<ToolResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +215,14 @@ pub struct History {
     pub goal_budget: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResult {
+    pub tool: String,
+    pub status: String,
+    pub count: u64,
+}
+
 // Match the outer metrics object: nested metric groups must also be named.
 fn named_group<'de, D, T>(d: D) -> std::result::Result<Option<Box<T>>, D::Error>
 where
@@ -221,8 +257,22 @@ impl Metrics {
                     .into_iter()
                     .flatten()
                     .all(|n| n.as_f64().is_some_and(|f| f >= 0.0))
-        }) && self.git.as_ref().is_none_or(|g| safe(&g.branch))
-            && self.history.as_ref().is_none_or(|h| safe(&h.goal_status))
+        }) && self
+            .git
+            .as_ref()
+            .is_none_or(|g| safe(&g.branch) && g.files.iter().all(|f| safe_field(&f.name)))
+            && self.history.as_ref().is_none_or(|h| {
+                [&h.goal_status, &h.cli_version, &h.approval, &h.sandbox]
+                    .into_iter()
+                    .all(safe)
+                    && h.skill_names
+                        .iter()
+                        .chain(&h.mcp_names)
+                        .all(|s| safe_field(s))
+                    && h.tool_results
+                        .iter()
+                        .all(|r| safe_field(&r.tool) && safe_field(&r.status))
+            })
     }
 }
 
