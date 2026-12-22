@@ -709,10 +709,7 @@ screen_reader_detection_done = true
     }
     assert!(!f.capture("%1").contains("other-candidate"));
     // /clear starts a fresh statusline provider while the old one is still
-    // connected. The new thread must appear before the next user message.
-    fn hud_thread(panel: &str) -> Option<&str> {
-        panel.split_once("Thread")?.1.split_whitespace().next()
-    }
+    // connected. The HUD must show the reset context before the next turn.
     for command in ["/clear", "/clear", "/new"] {
         answer_turn(&listener, &mut t)?;
         wait(
@@ -722,8 +719,7 @@ screen_reader_detection_done = true
             },
             "nonzero context before switching threads",
         );
-        let before = f.capture("%1");
-        let previous = hud_thread(&before).expect("initial thread");
+        assert!(!f.capture("%1").contains("Thread "));
         t.send(command.as_bytes());
         thread::sleep(Duration::from_millis(150));
         t.send(b"\r");
@@ -731,12 +727,11 @@ screen_reader_detection_done = true
             || {
                 t.drain();
                 let panel = f.capture("%1");
-                hud_thread(&panel).is_some_and(|id| id != previous)
-                    && panel.contains(" 0% (—/272k)")
-                    && !f.capture("%0").contains("Context")
+                panel.contains(" 0% (—/272k)") && !f.capture("%0").contains("Context")
             },
-            "new HUD thread and reset context before another turn",
+            "reset HUD context before another turn",
         );
+        assert!(!f.capture("%1").contains("Thread "));
         assert!(competitor.read().contains("Context"));
         assert!(!f.capture("%1").contains("other-candidate"));
     }

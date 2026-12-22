@@ -134,6 +134,7 @@ fn paged_context_keeps_the_token_unit_at_thirty_columns() {
 #[test]
 fn priorities_colors_units_and_display_settings() {
     let mut s = sample();
+    s.thread = "private-thread-id".into();
     let mut cfg = Settings::default();
     cfg.colors.insert("context".into(), "#abcd01".into());
     let first = pages(&s, (140, 3), &cfg);
@@ -163,12 +164,12 @@ fn priorities_colors_units_and_display_settings() {
         "Tokens",
         "Cache",
         "88%",
-        "Thread t",
         "Cost",
     ] {
         assert!(text.contains(part), "missing {part}\n{text}");
     }
     assert!(!text.contains("private"));
+    assert!(!text.contains("Thread "));
     s.metrics.usage_week_left_pct = None;
     s.metrics.usage_5h_reset_at = Some(1797656415);
     let d = &mut cfg.display;
@@ -603,7 +604,7 @@ fn session_rows_move_up_when_optional_details_are_missing() {
         let rows = lines(&s, (172, height), &cfg);
         let tokens = rows.iter().position(|row| row.contains("Tokens ")).unwrap();
         assert!(rows[tokens + 1].starts_with("5 MCP calls"), "{rows:?}");
-        assert_eq!(rows[tokens + 2], "Thread t");
+        assert_eq!(rows[tokens + 2], "─".repeat(172));
         assert!(rows.iter().all(|row| !row.trim().is_empty()));
     }
 }
@@ -692,6 +693,7 @@ fn expanded_layout_matches_project_meters_and_activity_order() {
     assert!(rows[3].ends_with(" │ Cost ~$0.86 │ Tokens 1.3M (in: 43k, cache: 1.3M, out: 10k)"));
     assert!(text.contains("○ idle │ perm: on-request │ sandbox: workspace-write"));
     assert!(text.contains("Started: ") && text.contains(" │ Last "));
+    assert!(rows[5].ends_with(" ago"), "{rows:?}");
     assert_eq!(rows[6], "─".repeat(185));
     assert_eq!(
         rows[7],

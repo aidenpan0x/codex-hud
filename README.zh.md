@@ -12,7 +12,7 @@ Codex HUD 是用 Rust 编写的 Codex CLI 启动器。它创建独立的 tmux �
 Context ██░░░░░░░░ 15% (45k/300k) │ Usage 5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
 Cache hit 96.7% │ Approx RAM ████░░░░░░ 9.1 GB / 24 GB (38%) │ Cost ~$0.86 │ Tokens 1.3M (in: 43k, cache: 1.3M, out: 10k)
 4 MCP calls │ ○ idle │ perm: on-request │ sandbox: workspace-write │ 2 turns
-Started: 2026-12-21 21:27 │ Last 09s ago │ Thread fixture-a
+Started: 2026-12-21 21:27 │ Last 09s ago
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ✓ run_command ×7 │ ✗ run_command ×2 │ ✓ edit_file ×4 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph
 ```
@@ -107,7 +107,7 @@ mkdir -p "$HOME/.config/codex-hud"
 | 选项 | 效果 |
 | --- | --- |
 | `panel.height` | 指定底栏行数，最多为终端行数减 13。省略时自动调整。终端为 16–29、30–44、45–59、60 行及以上时，默认分别显示 3、5、9、15 行。缺少可选信息时，下方内容自动上移补位 |
-| `display.fullPanel` | 默认开启。关闭后省略线程、时间、轮次、工具和任务详情，跳过历史数据库查询，自动高度最多 6 行 |
+| `display.fullPanel` | 默认开启。关闭后省略时间、轮次、工具和任务详情，跳过历史数据库查询，自动高度最多 6 行 |
 | `pathLevels` | 设为 1 到 3 时只显示路径末尾相应层数 |
 | `display.showMemoryUsage` | 在 macOS 完整面板显示系统内存估算值，默认开启 |
 | `display.usageValue` | `remaining` 显示剩余比例，`percent` 显示已用比例 |

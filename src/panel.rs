@@ -670,7 +670,7 @@ impl Layout<'_> {
         self.group(fields);
     }
 
-    fn session_info(&mut self, s: &Snapshot, h: &History) {
+    fn session_info(&mut self, h: &History) {
         let d = &self.cfg.display;
         let mut status = vec![];
         if d.show_mcp
@@ -730,7 +730,6 @@ impl Layout<'_> {
                 duration(self.now.saturating_sub(at))
             ));
         }
-        times.push(format!("Thread {}", s.thread));
         self.group(times);
     }
 
@@ -809,7 +808,7 @@ impl Layout<'_> {
         }
         self.resources(s, session);
         if d.full_panel {
-            self.session_info(s, h);
+            self.session_info(h);
             let start = self.rows.len();
             self.activity(h);
             // A divider should never occupy the last row or create a page.
@@ -1191,7 +1190,7 @@ mod tests {
             panel.redraw(&mut term, &cfg, true).unwrap();
         }
         assert_eq!(panel.page, 5);
-        term.backend_mut().resize(204, 3);
+        term.backend_mut().resize(204, 2);
         panel.redraw(&mut term, &cfg, false).unwrap();
         assert_eq!(panel.page, 1);
         term.backend_mut().resize(204, 10);
