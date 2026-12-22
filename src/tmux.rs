@@ -567,6 +567,17 @@ impl Tmux {
         Ok(())
     }
 
+    /// Avoid making the traditional detach shortcut terminate live work.
+    pub(crate) fn disable_detach(&self) -> Result<()> {
+        run(self.command()?.args([
+            "bind-key",
+            "d",
+            "display-message",
+            "Detach disabled. Exit Codex with /exit.",
+        ]))?;
+        Ok(())
+    }
+
     pub(crate) fn watch(&self) -> Result<tokio::process::Child> {
         tokio::process::Command::from(self.command()?)
             .args(["wait-for", "hud"])
@@ -653,6 +664,15 @@ impl Tmux {
 
     /// True only after removing the last verified target without extra panes.
     pub(crate) fn cleanup_verified(&self) -> Result<bool> {
+        self.cleanup_panes(false)
+    }
+
+    /// Only the supervisor of a terminal-bound session may close a live upper.
+    pub(crate) fn close_unattached(&self) -> Result<bool> {
+        self.cleanup_panes(true)
+    }
+
+    fn cleanup_panes(&self, close_unattached: bool) -> Result<bool> {
         self.apply(PanelCommand::Unbind)?;
         let verified = self.verify()?;
         if let Some(panel) = verified.panel
@@ -665,8 +685,28 @@ impl Tmux {
             return Ok(false);
         }
         let current = self.inspect()?;
-        // Never kill a released live command or an entire server. If the last known
-        // pane is removed, tmux itself exits only when genuinely empty.
+        // Check again on tmux's command queue in case a client connected
+        // or the pane was respawned since the last census.
+        if close_unattached && !current.dead && current.clients == 0 {
+            let condition = format!(
+                "#{{&&:#{{==:#{{session_attached}},0}},#{{==:#{{pane_pid}},{}}}}}",
+                self.upper_pid
+            );
+            let kill = format!("kill-pane -t {}", self.upper);
+            // The server socket may still accept connections briefly after
+            // the last pane was removed. Use the command result instead.
+            let result = run(self.command()?.args([
+                "if-shell",
+                "-F",
+                "-t",
+                &self.upper,
+                &condition,
+                &kill,
+                "display-message -p retained",
+            ]))?;
+            return Ok(!current.extra && result.is_empty());
+        }
+        // Never kill an entire server. tmux exits when genuinely empty.
         if !current.extra && (current.dead || self.reservation) {
             run(self.command()?.args(["kill-pane", "-t", &self.upper]))?;
             return Ok(true);

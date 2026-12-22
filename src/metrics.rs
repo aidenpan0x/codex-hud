@@ -38,6 +38,9 @@ pub struct Settings {
     pub panel_height: Option<u16>,
     #[serde(default)]
     pub auto_attach: bool,
+    /// Older frozen sessions were always detachable. New launches opt in.
+    #[serde(default = "enabled")]
+    pub keep_alive: bool,
     /// Private launch directory used to verify the active workspace.
     #[serde(default)]
     pub startup_directory: Option<PathBuf>,
@@ -239,7 +242,9 @@ impl Settings {
                 .filter(|n| (1..=3).contains(n))
                 .map(|n| n as usize),
             startup_directory: None,
-            auto_attach: root["sessions"]["autoAttach"].as_bool().unwrap_or(false),
+            keep_alive: root["sessions"]["keepAlive"] == true,
+            auto_attach: root["sessions"]["keepAlive"] == true
+                && root["sessions"]["autoAttach"] == true,
             panel_height: root["panel"]["height"]
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())

@@ -100,9 +100,16 @@ pub async fn replace(socket: &Path) -> Result<()> {
     let listener = UnixListener::bind(socket)?;
     let mut layout = Layout::new(&Settings::default(), 0);
     layout.apply(LayoutEvent::Disable, 0);
+    // A replacement must honor the original session's lifetime even if
+    // the user has edited local.json. Preserve unknown legacy sessions.
+    let keep_alive = fs::read(store.dir().join("settings.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<(Settings, PathBuf)>(&data).ok())
+        .is_none_or(|(settings, _)| settings.keep_alive);
     let mut session = Session {
         owner,
         tmux,
+        keep_alive,
         layout,
         panel: None,
         project: None,
@@ -210,12 +217,13 @@ async fn run(owner: Owner, control: UnixListener, settings: Settings) -> Result<
         }
     };
     let tmux = tmux.ok_or_else(invalid)?;
-    // A vanished launcher cannot cancel or replay a committed release.
+    // Never replay a committed release, even if its launcher has vanished.
     let online = send(&mut launcher.socket, Control::Released).await.is_ok();
     let project = crate::project::Project::load(store).ok();
     let mut session = Session {
         owner,
         tmux,
+        keep_alive: settings.keep_alive,
         layout,
         panel: Some(panel),
         project,
@@ -293,6 +301,9 @@ async fn prepare(
         }
     };
     tmux.inspect()?;
+    if !settings.keep_alive {
+        tmux.disable_detach()?;
+    }
     let (mut gate, _) = listener.accept().await?;
     fs::remove_file(gate_path)?;
     gate.write_all(&bytes).await?;
@@ -371,6 +382,7 @@ impl Drop for Panel {
 struct Session {
     owner: Owner,
     tmux: Tmux,
+    keep_alive: bool,
     layout: Layout,
     panel: Option<Panel>,
     project: Option<crate::project::Project>,
@@ -446,7 +458,7 @@ impl Session {
     async fn manage(&mut self, control: UnixListener, takeover: Option<Peer>) -> Result<()> {
         let start = Instant::now();
         let actual = match self.monitor(control, takeover).await {
-            Ok(dead) => Some(dead),
+            Ok(targets) => Some(targets),
             Err(e) => match self.tmux.inspect_upper() {
                 Ok(Some(t)) if t.dead => Some(t),
                 Ok(None) => None,
@@ -472,7 +484,12 @@ impl Session {
             let _ = send(&mut peer.socket, Control::End(code as u8)).await;
             confirmed = Self::receipt(peer, written + Duration::from_secs(1)).await;
         }
-        let removed = self.tmux.cleanup_verified().unwrap_or(false) || self.tmux.gone();
+        let cleanup = if !self.keep_alive && actual.as_ref().is_some_and(|t| !t.dead) {
+            self.tmux.close_unattached()
+        } else {
+            self.tmux.cleanup_verified()
+        };
+        let removed = cleanup.unwrap_or(false) || self.tmux.gone();
         if self.awaiting_resume {
             // A competing attach cannot acknowledge the result on behalf
             // of the original launcher that is still reconnecting.
@@ -584,7 +601,9 @@ impl Session {
         loop {
             if inspect {
                 let t = self.tmux.inspect()?;
-                if t.dead {
+                // Startup has a launcher reservation before the first client
+                // connects. On hangup, either socket can disappear first.
+                if t.dead || (!self.keep_alive && self.launcher.is_none() && t.clients == 0) {
                     return Ok(t);
                 }
                 if hint_pending && t.clients > 0 && t.active && !t.extra {
@@ -632,6 +651,7 @@ impl Session {
                     if t.dead { return Ok(t); }
                     self.expires = None;
                     if expired {
+                        if !self.keep_alive && t.clients == 0 { return Ok(t); }
                         if let Some(peer) = &mut self.launcher {
                             let _ = send(&mut peer.socket, Control::Deny).await;
                         }
@@ -662,8 +682,10 @@ impl Session {
                     }
                     let t = self.tmux.inspect()?;
                     if t.dead { return Ok(t); }
+                    if !self.keep_alive && gone && t.clients == 0 { return Ok(t); }
                     let mut peer = self.launcher.take().unwrap();
                     self.forget_launcher();
+                    inspect = true;
                     if gone {
                         let reply = if attached {Control::Detached} else {Control::Deny};
                         let _ = send(&mut peer.socket, reply).await;

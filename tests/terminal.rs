@@ -112,6 +112,15 @@ impl Fixture {
     fn file(&self, name: &str) -> PathBuf {
         self.home.path().join(name)
     }
+    fn persistent_shell(&self, cmd: &str) -> Result<Terminal> {
+        fs::write(
+            self.file("persistent.json"),
+            r#"{"sessions":{"keepAlive":true}}"#,
+        )?;
+        self.shell(&format!(
+            "export CODEX_HUD_CONFIG=$HOME/persistent.json; {cmd}"
+        ))
+    }
     fn shell(&self, cmd: &str) -> Result<Terminal> {
         let pty = native_pty_system().openpty(size(62))?;
         let mut c = CommandBuilder::new("/bin/zsh");
@@ -430,6 +439,34 @@ fn wheel_reaches_codex_only_and_keeps_focus() -> Result<()> {
 }
 
 #[test]
+#[ignore = "isolated terminal hangup and private tmux server"]
+fn closing_terminal_ends_codex_and_hud_by_default() -> Result<()> {
+    let f = Fixture::new(true)?;
+    let mut term = f.shell("source \"$HUD_INIT\" && codex")?;
+    let pid = f.ready(&mut term).parse::<i32>()?;
+    wait(|| f.file("input").exists(), "Codex input");
+    assert!(
+        !f.tmux(&["list-keys", "-T", "prefix", "d"])
+            .contains("detach-client")
+    );
+    drop(term);
+    wait_for_exit(pid);
+    f.cleaned();
+    assert!(f.sessions().is_empty());
+    Ok(())
+}
+
+fn wait_for_exit(pid: i32) {
+    assert!(pid > 1);
+    wait(
+        // SAFETY: signal zero only checks whether the fixture process exists.
+        || unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+        "Codex process exit",
+    );
+}
+
+#[test]
 #[ignore = "isolated zsh and private tmux servers"]
 fn terminal_contract() -> Result<()> {
     let a = Fixture::new(true)?;
@@ -463,7 +500,7 @@ fn terminal_contract() -> Result<()> {
         })
     };
     assert!(sentinel_bound());
-    let mut first = a.shell("source \"$HUD_INIT\" && codex")?;
+    let mut first = a.persistent_shell("source \"$HUD_INIT\" && codex")?;
     let pid = a.ready(&mut first);
     assert_eq!(a.show("#{pane_height}"), "46");
     let mut peer = Peer::new(&a)?;
@@ -766,11 +803,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
     Ok(())
 }
 
-#[test]
-#[ignore = "isolated real Codex CLI with a loopback-only model fixture"]
-fn native_hints_and_single_sender() -> Result<()> {
-    let f = Fixture::new(false)?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+fn configure_local_codex(f: &Fixture, listener: &std::net::TcpListener) -> Result<String> {
     let config = format!(
         r#"
 model = "gpt-5.4"
@@ -792,6 +825,41 @@ screen_reader_detection_done = true
         f.home.path()
     );
     fs::write(f.file(".codex/config.toml"), &config)?;
+    Ok(config)
+}
+
+#[test]
+#[ignore = "isolated real Codex CLI terminal hangup"]
+fn closing_terminal_stops_native_codex_with_quiet_stdout() -> Result<()> {
+    let f = Fixture::new(false)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    configure_local_codex(&f, &listener)?;
+    fs::write(
+        f.file("hud.json"),
+        r#"{"sessions":{"autoAttach":true},"display":{"nativeStatusline":"off"}}"#,
+    )?;
+    let mut term =
+        f.shell("export CODEX_HUD_CONFIG=$HOME/hud.json; source \"$HUD_INIT\" && codex")?;
+    let pid = f.ready(&mut term).parse::<i32>()?;
+    wait(
+        || {
+            term.drain();
+            f.capture("%1").contains("Context")
+        },
+        "native Codex HUD",
+    );
+    drop(term);
+    wait_for_exit(pid);
+    f.cleaned();
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated real Codex CLI with a loopback-only model fixture"]
+fn native_hints_and_single_sender() -> Result<()> {
+    let f = Fixture::new(false)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let config = configure_local_codex(&f, &listener)?;
     fs::write(
         f.file("hud.json"),
         r#"{"panel":{"height":6},"display":{"showUsage":false}}"#,
@@ -903,6 +971,12 @@ exec "$HOME/real-tmux" "$@"
     fs::set_permissions(shim, fs::Permissions::from_mode(0o700))?;
     let (code, output) = f.shell("codex-hud-rs")?.finish();
     assert_eq!(code, 125);
+    assert!(!output.contains("codex-hud-rs attach"), "{output}");
+    f.cleaned();
+    fs::remove_dir(f.file("failed-once"))?;
+    fs::remove_file(f.file("calls"))?;
+    let (code, output) = f.persistent_shell("codex-hud-rs")?.finish();
+    assert_eq!(code, 125);
     assert!(f.file("failed-once").exists());
     let id = f.dir().file_name().unwrap().to_str().unwrap().to_string();
     let retry = format!("codex-hud-rs attach {id}");
@@ -942,7 +1016,7 @@ fn here_reuses_only_a_confirmed_project_without_replaying_codex() -> Result<()> 
     fs::create_dir(f.file("sub"))?;
     fs::create_dir(f.file("linked"))?;
     fs::write(f.file("linked/.git"), "gitdir: ../.git/worktrees/linked")?;
-    let mut first = f.shell("codex-hud-rs")?;
+    let mut first = f.persistent_shell("codex-hud-rs")?;
     let pid = f.ready(&mut first);
     let mut peer = Peer::new(&f)?;
     let cwd = f.home.path().to_str().unwrap();
@@ -964,7 +1038,7 @@ fn here_reuses_only_a_confirmed_project_without_replaying_codex() -> Result<()> 
 }
 
 fn start_detached(f: &Fixture, command: &str) -> Result<(String, String, Peer)> {
-    let mut t = f.shell(command)?;
+    let mut t = f.persistent_shell(command)?;
     let mut id = String::new();
     wait(
         || {
@@ -1084,7 +1158,10 @@ const AUTO: &str = "export CODEX_HUD_CONFIG=$HOME/auto.json; source \"$HUD_INIT\
 #[ignore = "private tmux project routing"]
 fn auto_attach_checks_workspace_and_never_steals_or_replays() -> Result<()> {
     let f = Fixture::new(true)?;
-    fs::write(f.file("auto.json"), r#"{"sessions":{"autoAttach":true}}"#)?;
+    fs::write(
+        f.file("auto.json"),
+        r#"{"sessions":{"keepAlive":true,"autoAttach":true}}"#,
+    )?;
     let (id, pid, mut peer) = start_detached(&f, "codex-hud-rs")?;
     let sock = f.root.join(&id).join("tmux");
     let mut resumed = f.shell(AUTO)?;
@@ -1155,7 +1232,10 @@ fn auto_attach_checks_workspace_and_never_steals_or_replays() -> Result<()> {
 #[ignore = "two concurrent shells, isolated private tmux"]
 fn two_auto_launchers_create_only_one_process() -> Result<()> {
     let f = Fixture::new(true)?;
-    fs::write(f.file("auto.json"), r#"{"sessions":{"autoAttach":true}}"#)?;
+    fs::write(
+        f.file("auto.json"),
+        r#"{"sessions":{"keepAlive":true,"autoAttach":true}}"#,
+    )?;
     let mut a = f.shell(AUTO)?;
     let mut b = f.shell(AUTO)?;
     let mut output = String::new();
@@ -1183,7 +1263,10 @@ fn two_auto_launchers_create_only_one_process() -> Result<()> {
 #[ignore = "isolated account change and private tmux"]
 fn auto_attach_requires_unchanged_auth_and_explicit_new_still_works() -> Result<()> {
     let f = Fixture::new(true)?;
-    fs::write(f.file("auto.json"), r#"{"sessions":{"autoAttach":true}}"#)?;
+    fs::write(
+        f.file("auto.json"),
+        r#"{"sessions":{"keepAlive":true,"autoAttach":true}}"#,
+    )?;
     fs::write(f.file(".codex/auth.json"), "{}")?;
     let (id, _, _peer) = start_detached(&f, "codex-hud-rs")?;
     fs::write(f.file(".codex/auth.json"), r#"{"account":"changed"}"#)?;

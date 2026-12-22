@@ -147,7 +147,7 @@ fn rollback_preserves_live_session() -> Result<()> {
     fs::write(h.join(".codex/config.toml"), "# personal\n")?;
     fs::write(
         h.join("local.json"),
-        "{\"display\":{\"showUsage\":false}}\n",
+        "{\"display\":{\"showUsage\":false},\"sessions\":{\"keepAlive\":true}}\n",
     )?;
     let original = fs::read_link(&link)?;
     let configs = || {

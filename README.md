@@ -70,9 +70,13 @@ If you're migrating from the old launcher, replace any block in `.zshrc` that st
 
 ## Sessions
 
+By default the HUD starts and exits with Codex. **Closing the window or tab also ends Codex and the HUD, interrupting any work in progress.** Ctrl+B followed by d is disabled in this mode. Run `codex resume --last` to continue a saved conversation later.
+
+To keep Codex running after closing the terminal, add `"sessions": { "keepAlive": true }` to your top-level settings. This enables detaching and reattaching. Existing sessions retain their original settings.
+
 | Goal | Action |
 | --- | --- |
-| Detach and leave Codex running | Press **Ctrl+B**, release, then press lowercase **d** |
+| Detach and leave Codex running | With `keepAlive` enabled, press **Ctrl+B**, release, then press lowercase **d** |
 | List HUD sessions | Run `codex-hud-rs sessions` outside tmux |
 | Reattach to the same process | Run `codex-hud-rs attach ID` with the HUD session ID from the list |
 | Start a new CLI for the last conversation | Run `codex-hud-rs resume --last` in your project |
@@ -90,7 +94,7 @@ Run **`codex-hud-rs here`** outside tmux. A single confirmed, detached session w
 
 Matching uses the same `CODEX_HOME` and nearest Git worktree root. Linked worktrees, submodules and nested repositories stay separate. Outside Git, the physical directory must match. The active reader must confirm that the thread directory matches the launch directory. If account file metadata changes (including token refresh), the panel is unavailable, or the workspace is unconfirmed, verify the target before using `codex-hud-rs attach ID`. Older sessions remain accessible by ID. Reattaching retains the original settings.
 
-To opt into automatic reattachment for bare `codex` in the zsh integration, merge `"sessions": { "autoAttach": true }` into the top level of your settings. It defaults to off. With no project match it starts a session. For multiple or busy candidates, choose an available number, type `n` for a new session, or press Enter to cancel. It never takes over a busy terminal. Retry if another launch for this project is in progress. Commands with arguments, including `resume` and `fork`, keep their original behavior.
+To opt into automatic reattachment for bare `codex` in the zsh integration, merge `"sessions": { "keepAlive": true, "autoAttach": true }` into the top level of your settings. Both settings default to off. `autoAttach` alone has no effect. With no project match it starts a session. For multiple or busy candidates, choose an available number, type `n` for a new session, or press Enter to cancel. It never takes over a busy terminal. Retry if another launch for this project is in progress. Commands with arguments, including `resume` and `fork`, keep their original behavior.
 
 The private runtime directory holds directory identifiers, account file metadata, scope revisions and the local launch path. The project record excludes credentials and conversation content. Automatic mode retains empty project lock files. Process exit releases the lock.
 

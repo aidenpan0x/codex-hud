@@ -160,7 +160,7 @@ pub(crate) fn codex_home(cwd: &Path) -> Option<PathBuf> {
 }
 
 impl Invocation {
-    /// Pass only the original Codex arguments (excluding argv[0]).
+    /// Pass only the original Codex arguments (excluding `argv[0]`).
     pub fn current(entry: Entry, args: Vec<OsString>, capabilities: Capabilities) -> Result<Self> {
         let cwd = env::current_dir()?;
         Ok(Self {

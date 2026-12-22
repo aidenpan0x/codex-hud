@@ -99,7 +99,15 @@ async fn main() -> std::io::Result<()> {
         }
         "__supervise" => {
             std::fs::write("supervisor-pid", std::process::id().to_string())?;
-            serve(&socket, Settings::default()).await
+            // Protocol fixtures release the upper before simulating clients.
+            serve(
+                &socket,
+                Settings {
+                    keep_alive: true,
+                    ..Settings::default()
+                },
+            )
+            .await
         }
         "__wait" => {
             if Path::new("late-upper").exists() {
