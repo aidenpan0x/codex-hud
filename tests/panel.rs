@@ -591,6 +591,24 @@ fn narrow_full_context_keeps_unit() {
 }
 
 #[test]
+fn session_rows_move_up_when_optional_details_are_missing() {
+    let cfg = Settings::default();
+    let mut s = sample();
+    s.metrics.history = Some(Box::new(History {
+        mcp: Some(5),
+        turns: Some(3),
+        ..Default::default()
+    }));
+    for height in [9, 15] {
+        let rows = lines(&s, (172, height), &cfg);
+        let tokens = rows.iter().position(|row| row.contains("Tokens ")).unwrap();
+        assert!(rows[tokens + 1].starts_with("5 MCP calls"), "{rows:?}");
+        assert_eq!(rows[tokens + 2], "Thread t");
+        assert!(rows.iter().all(|row| !row.trim().is_empty()));
+    }
+}
+
+#[test]
 fn expanded_layout_matches_project_meters_and_activity_order() {
     let mut cfg = Settings::default();
     cfg.display.show_auth = true;
@@ -680,11 +698,10 @@ fn expanded_layout_matches_project_meters_and_activity_order() {
         "✓ run_command ×7 │ ✗ edit_file ×2 │ ✓ Skills (2): review, verify │ ✓ MCPs (1): codegraph"
     );
     for height in [9, 15] {
-        let spaced = lines(&s, (185, height), &cfg);
-        assert_eq!(spaced.len(), 9);
-        assert!(spaced[4].is_empty());
-        assert!(spaced[5].contains("○ idle"));
-        assert_eq!(spaced[8], rows[7]);
+        let expanded = lines(&s, (185, height), &cfg);
+        assert_eq!(expanded.len(), 8);
+        assert!(expanded[4].starts_with("4 MCP calls │ ○ idle"));
+        assert_eq!(expanded[7], rows[7]);
     }
     let mut manual = cfg.clone();
     manual.panel_height = Some(9);

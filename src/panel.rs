@@ -794,7 +794,7 @@ impl Layout<'_> {
         }
     }
 
-    fn build(mut self, s: &Snapshot, height: usize, footer_rows: usize) -> Page {
+    fn build(mut self, s: &Snapshot, height: usize) -> Page {
         let d = &self.cfg.display;
         let empty = Session::default();
         let session = s.metrics.session.as_deref().unwrap_or(&empty);
@@ -809,7 +809,6 @@ impl Layout<'_> {
         }
         self.resources(s, session);
         if d.full_panel {
-            let session_start = self.rows.len();
             self.session_info(s, h);
             let start = self.rows.len();
             self.activity(h);
@@ -825,14 +824,6 @@ impl Layout<'_> {
                         style(self.cfg, "label"),
                     )),
                 );
-            }
-            // Use the extra whole row for spacing only if everything fits.
-            if self.cfg.panel_height.unwrap_or(0) == 0
-                && height >= 9
-                && self.rows.len() > session_start
-                && self.rows.len() + footer_rows < height
-            {
-                self.rows.insert(session_start, Line::default());
             }
         }
         self.rows
@@ -856,7 +847,7 @@ fn paginate(snapshot: &Snapshot, size: (u16, u16), settings: &Settings, idle: bo
             now,
             rows: vec![],
         }
-        .build(snapshot, height, usize::from(separate))
+        .build(snapshot, height)
     };
     let mut rows = build(width);
     let reserve = if width >= 24 {

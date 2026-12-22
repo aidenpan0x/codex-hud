@@ -11,7 +11,6 @@ Here are a few sample rows from a wide terminal.
 ~metrics.rs(+31 -40) ~panel.rs(+2 -3)
 Context ██░░░░░░░░ 15% (45k/300k) │ Usage 5h ░░░░░░░░░░ 0% left │ Weekly ████████░░ 81% left
 Cache hit 96.7% │ Approx RAM ████░░░░░░ 9.1 GB / 24 GB (38%) │ Cost ~$0.86 │ Tokens 1.3M (in: 43k, cache: 1.3M, out: 10k)
-
 4 MCP calls │ ○ idle │ perm: on-request │ sandbox: workspace-write │ 2 turns
 Started: 2026-12-21 21:27 │ Last 09s ago │ Thread fixture-a
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -107,7 +106,7 @@ Save this example to `$CODEX_HUD_CONFIG` or merge the fields you want into your 
 
 | Option | Effect |
 | --- | --- |
-| `panel.height` | Request a height in rows, capped at terminal rows minus 13. Omit for automatic sizing. Terminals with 16–29, 30–44, 45–59 and 60+ rows default to 3, 5, 9 and 15 HUD rows respectively. The 9- and 15-row layouts leave a blank line before session details when space permits |
+| `panel.height` | Request a height in rows, capped at terminal rows minus 13. Omit for automatic sizing. Terminals with 16–29, 30–44, 45–59 and 60+ rows default to 3, 5, 9 and 15 HUD rows respectively. When optional rows are missing, the rows below move up to fill the gap |
 | `display.fullPanel` | On by default. Turning it off hides thread, time, turn, tool and task details, skips history database queries and caps automatic height at 6 rows |
 | `pathLevels` | Set to 1, 2 or 3 to keep that many trailing path components |
 | `display.showMemoryUsage` | Show estimated system RAM use on macOS in the full panel. Defaults to on |
