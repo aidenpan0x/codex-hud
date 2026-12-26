@@ -212,13 +212,13 @@ impl Layout<'_> {
             if line.width() + sep.width() + field.width() > self.width {
                 self.push(std::mem::take(line));
             } else {
-                line.push_span(Span::styled(sep, style(self.cfg, "label")));
+                line.push_span(Span::styled(sep, style(self.cfg, "track")));
             }
         }
         line.spans.extend(field.spans);
     }
 
-    fn group(&mut self, fields: impl IntoIterator<Item = String>) {
+    fn group<T: Into<Row>>(&mut self, fields: impl IntoIterator<Item = T>) {
         let mut line = Row::default();
         for field in fields {
             self.append(&mut line, " │ ", field);
@@ -228,17 +228,28 @@ impl Layout<'_> {
         }
     }
 
-    fn bar(&self, value: Option<u8>, size: usize) -> String {
-        let Some(p) = value else { return String::new() };
+    fn bar(&self, value: Option<u8>, size: usize, key: &str) -> Row {
+        let Some(p) = value else {
+            return Row::default();
+        };
         let full = (usize::from(p.min(100)) * size + 50) / 100;
-        let fill = |key: &str, n| self.cfg.colors[key].repeat(n);
-        fill("barFilled", full) + &fill("barEmpty", size - full) + " "
+        Line::from(vec![
+            Span::styled(
+                self.cfg.colors["barFilled"].repeat(full),
+                style(self.cfg, key),
+            ),
+            Span::styled(
+                self.cfg.colors["barEmpty"].repeat(size - full),
+                style(self.cfg, "track"),
+            ),
+            Span::raw(" "),
+        ])
     }
 
     fn meters(&mut self, s: &Snapshot) {
         let m = &s.metrics;
         let d = &self.cfg.display;
-        let mut context = self.context(s);
+        let mut context = self.context(s, 10);
         if !d.show_usage {
             self.push(context);
             return;
@@ -252,7 +263,7 @@ impl Layout<'_> {
             self.push(context);
             return;
         }
-        let pair = |bars: bool, pace: bool| {
+        let pair = |size: usize, pace: bool| {
             let mut items = vec![];
             for (name, left, reset, window, used_bps) in [
                 (
@@ -323,13 +334,11 @@ impl Layout<'_> {
                         }
                     }
                 }
-                let bar = self.bar(p, 10);
-                if bars
+                let bar = self.bar(p, size, key);
+                let show_bar = size > 0
+                    && p.is_some()
                     && d.usage_bar_enabled
-                    && value.width() + suffix.width() + bar.width() + 10 <= self.width
-                {
-                    value = format!("{name} {bar}{}", percent(p, unit));
-                }
+                    && value.width() + suffix.width() + bar.width() + 10 <= self.width;
                 if value.width() > self.width {
                     let short = if name == "Weekly" { "W" } else { name };
                     value = format!("{short} {}", percent(p, unit));
@@ -337,7 +346,18 @@ impl Layout<'_> {
                         value = percent(p, unit);
                     }
                 }
-                let mut row = Line::from(Span::styled(value, style(self.cfg, key)));
+                let mut row = if show_bar {
+                    let mut row =
+                        Line::from(Span::styled(format!("{name} "), style(self.cfg, key)));
+                    row.spans.extend(bar.spans);
+                    row.push_span(Span::styled(
+                        percent(p, unit),
+                        style(self.cfg, key).add_modifier(Modifier::BOLD),
+                    ));
+                    row
+                } else {
+                    Line::from(Span::styled(value, style(self.cfg, key)))
+                };
                 if !suffix.is_empty() {
                     row.push_span(Span::styled(suffix, style(self.cfg, "label")));
                 }
@@ -347,19 +367,28 @@ impl Layout<'_> {
             let row = items.pop().unwrap();
             (row, week)
         };
-        for (bars, pace) in [(true, true), (false, true), (false, false)] {
+        for (bars, pace) in [(10, true), (6, true), (0, true), (0, false)] {
             let (five, week) = pair(bars, pace);
             let mut row = Line::from(Span::styled("Usage ", style(self.cfg, "label")));
             if row.width() + five.width() + 3 + week.width() <= self.width {
                 row.spans.extend(five.spans);
-                row.push_span(Span::styled(" │ ", style(self.cfg, "label")));
+                row.push_span(Span::styled(" │ ", style(self.cfg, "track")));
                 row.spans.extend(week.spans);
+                // Keep all three meters together when shorter bars are enough.
+                if bars == 10 && context.width() + 3 + row.width() > self.width {
+                    let compact = self.context(s, 6);
+                    let (short, weekly) = pair(6, true);
+                    if compact.width() + 3 + 6 + short.width() + 3 + weekly.width() <= self.width {
+                        context = compact;
+                        continue;
+                    }
+                }
                 self.append(&mut context, " │ ", row);
                 self.push(context);
                 return;
             }
         }
-        let (five, week) = pair(true, true);
+        let (five, week) = pair(10, true);
         self.push(context);
         for mut item in [five, week] {
             if item.width() + 6 <= self.width {
@@ -370,31 +399,27 @@ impl Layout<'_> {
         }
     }
 
-    fn context(&self, s: &Snapshot) -> Row {
+    fn context(&self, s: &Snapshot, size: usize) -> Row {
         let d = &self.cfg.display;
         let m = &s.metrics;
         let used = m.context_used_pct;
         let value = context_text(m, d, Some(self.width));
-        let bar = self.bar(used, 10);
-        let value = if d.show_context_bar && bar.width() + value.width() + 8 <= self.width {
-            bar + &value
-        } else {
-            value
-        };
         let key = match used {
             Some(85..) => "critical",
             Some(70..) => "warning",
             _ => "context",
         };
-        let amount = Span::styled(value, style(self.cfg, key));
+        let amount = Span::styled(value, style(self.cfg, key).add_modifier(Modifier::BOLD));
         if amount.width() + 8 > self.width {
-            Line::from(amount)
-        } else {
-            Line::from(vec![
-                Span::styled("Context ", style(self.cfg, "label")),
-                amount,
-            ])
+            return Line::from(amount);
         }
+        let mut row = Line::from(Span::styled("Context ", style(self.cfg, "label")));
+        let bar = self.bar(used, size, key);
+        if d.show_context_bar && bar.width() + amount.width() + 8 <= self.width {
+            row.spans.extend(bar.spans);
+        }
+        row.push_span(amount);
+        row
     }
 
     fn git(&self, s: &Snapshot) -> Vec<Row> {
@@ -567,7 +592,7 @@ impl Layout<'_> {
 
     fn resources(&mut self, s: &Snapshot, session: &Session) {
         let d = &self.cfg.display;
-        let mut fields = vec![];
+        let mut fields: Vec<Row> = vec![];
         if d.show_cache_hit_rate {
             let hit = match (session.cache_read_tokens, session.input_tokens) {
                 (Some(r), Some(n)) if n > 0 && r <= n => {
@@ -575,21 +600,21 @@ impl Layout<'_> {
                 }
                 _ => number(s.metrics.cache_hit_pct.map(|n| format!("{n}%"))),
             };
-            fields.push(format!("Cache hit {hit}"));
+            fields.push((format!("Cache hit {hit}")).into());
         }
         if d.show_prompt_cache {
             if !d.show_session_tokens
                 && let Some(n) = session.cache_read_tokens
             {
-                fields.push(format!("Cache read {}", tokens(Some(n))));
+                fields.push((format!("Cache read {}", tokens(Some(n)))).into());
             }
             if let Some(n @ 1..) = session.cache_write_tokens {
-                fields.push(format!("Cache write {}", tokens(Some(n))));
+                fields.push((format!("Cache write {}", tokens(Some(n)))).into());
             }
             if let Some(n @ 1..) = session.other_input_tokens
                 && !d.show_session_tokens
             {
-                fields.push(format!("Other input {}", tokens(Some(n))));
+                fields.push((format!("Other input {}", tokens(Some(n)))).into());
             }
         }
         if d.full_panel
@@ -597,29 +622,35 @@ impl Layout<'_> {
             && let Some((used, total)) = memory()
         {
             let pct = (100.0 * used / total).round() as u8;
-            let bar = self.bar(Some(pct), 10);
+            let bar = self.bar(Some(pct), 10, "label");
             let value = format!("{used:.1} GB / {total:.0} GB ({pct}%)");
             if 11 + bar.width() + value.width() <= self.width {
-                fields.push(format!("Approx RAM {bar}{value}"));
+                let mut row = Row::from("Approx RAM ");
+                row.spans.extend(bar.spans);
+                row.push_span(value);
+                fields.push(row);
             } else if 11 + value.width() <= self.width {
-                fields.push(format!("Approx RAM {value}"));
+                fields.push((format!("Approx RAM {value}")).into());
             } else {
-                fields.push(format!("RAM {pct}%"));
+                fields.push((format!("RAM {pct}%")).into());
             }
         }
         if d.show_cost {
-            fields.push(format!(
-                "Cost {}",
-                number(
-                    session
-                        .cost_usd
-                        .as_ref()
-                        .and_then(|v| v.as_f64())
-                        .map(|v| format!("~${v:.2}"))
-                )
-            ));
+            fields.push(
+                (format!(
+                    "Cost {}",
+                    number(
+                        session
+                            .cost_usd
+                            .as_ref()
+                            .and_then(|v| v.as_f64())
+                            .map(|v| format!("~${v:.2}"))
+                    )
+                ))
+                .into(),
+            );
             if let Some(credits) = &session.credits {
-                fields.push(format!("Credits {credits}"));
+                fields.push((format!("Credits {credits}")).into());
             }
         }
         if d.show_session_tokens {
@@ -638,10 +669,10 @@ impl Layout<'_> {
             let total = format!("Tokens {}", tokens(total));
             let summary = format!("{total} ({})", parts.join(", "));
             if summary.width() <= self.width {
-                fields.push(summary);
+                fields.push((summary).into());
             } else {
-                fields.push(total);
-                fields.extend(parts);
+                fields.push((total).into());
+                fields.extend(parts.into_iter().map(Row::from));
             }
         }
         self.group(fields);
@@ -797,7 +828,7 @@ impl Layout<'_> {
                     start,
                     Line::from(Span::styled(
                         "─".repeat(self.width),
-                        style(self.cfg, "label"),
+                        style(self.cfg, "track"),
                     )),
                 );
             }

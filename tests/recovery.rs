@@ -1,6 +1,6 @@
 include!("support/fixture.rs");
 
-use codex_hud_rs::{session, tmux::Tmux};
+use codex_hud::{session, tmux::Tmux};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 fn tmux(s: &Store, args: &[&str]) -> String {

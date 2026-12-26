@@ -14,7 +14,7 @@ fn tmux(store: &Store, args: &[&str]) -> String {
 async fn reserve(store: &Store) -> (UnixStream, bool) {
     let mut control = UnixStream::connect(store.control()).await.unwrap();
     control.write_all(&frame(Control::Attach)).await.unwrap();
-    use codex_hud_rs::wire::{Channel, Decoder, Role};
+    use codex_hud::wire::{Channel, Decoder, Role};
     let mut decoder = Decoder::new(Channel::Control, Role::Supervisor);
     let granted = timeout(Duration::from_secs(1), async {
         loop {
@@ -168,7 +168,7 @@ async fn foreign_pane_survives() {
     tmux(&store, &["kill-server"]);
 }
 
-use codex_hud_rs::session::{self, Status};
+use codex_hud::session::{self, Status};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 #[tokio::test]

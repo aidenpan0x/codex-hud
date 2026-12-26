@@ -41,30 +41,30 @@ For a fresh installation, run the following commands. If you already have a chec
 ```sh
 git clone https://github.com/aidenpan0x/codex-hud.git "$HOME/src/codex-hud" &&
 cd "$HOME/src/codex-hud" &&
-cargo install --locked --path . --root "$HOME/.local/opt/codex-hud"
+./install.sh
 ```
 
 Enable the launcher in the current shell. The session list can be empty on first use.
 
 ```sh
-export PATH="$HOME/.local/opt/codex-hud/bin:$PATH"
-codex-hud-rs sessions
+export PATH="$HOME/.codex/codex-hud:$PATH"
+codex-hud sessions
 ```
 
-Enter your project directory and run **`codex-hud-rs`**. Look for the Codex prompt above the HUD. Cargo installs only `codex-hud-rs`. It leaves your shell configuration alone and creates no `codex-hud` alias.
+Enter your project directory and run **`codex-hud`**. Look for the Codex prompt above the HUD. The script installs `codex-hud` and `hud.zsh` in `~/.codex/codex-hud/` and leaves your shell configuration unchanged.
 
 The launcher passes `--no-daemon` and MCP status line settings to that Codex process. Codex 0.179.0 uses embedded mode for per-session configuration overrides. For faster returns to the same project, enable automatic reattachment below. You can skip manual MCP registration, `/statusline` selection and edits to `~/.codex/config.toml`.
 
 ### Optional automatic startup in zsh
 
-To start the HUD when you type `codex`, add these lines to `${ZDOTDIR:-$HOME}/.zshrc`, keep the checkout in place and open a new tab. For manual startup only, add just the first line to your shell's startup file.
+To start the HUD when you type `codex`, add these lines to `${ZDOTDIR:-$HOME}/.zshrc` and open a new tab. For manual startup only, add just the first line to your shell's startup file.
 
 ```zsh
-export PATH="$HOME/.local/opt/codex-hud/bin:$PATH"
-source "$HOME/src/codex-hud/integration/hud.zsh"
+export PATH="$HOME/.codex/codex-hud:$PATH"
+source "$HOME/.codex/codex-hud/hud.zsh"
 ```
 
-The [zsh integration](integration/hud.zsh) preserves existing `codex` aliases and functions. Automatic startup supports interactive `codex`, `codex resume` and `codex fork`. To select a model, run `codex-hud-rs -m MODEL_ID` with an available model ID. Use `command codex` to bypass the function once.
+The [zsh integration](integration/hud.zsh) preserves existing `codex` aliases and functions. Automatic startup supports interactive `codex`, `codex resume` and `codex fork`. To select a model, run `codex-hud -m MODEL_ID` with an available model ID. Use `command codex` to bypass the function once.
 
 If you're migrating from the old launcher, replace any block in `.zshrc` that still loads `codex/hud.zsh` to avoid a function name conflict. If you manually registered the old MCP server, verify its path before removing settings that point to a deleted script.
 
@@ -77,9 +77,9 @@ To keep Codex running after closing the terminal, add `"sessions": { "keepAlive"
 | Goal | Action |
 | --- | --- |
 | Detach and leave Codex running | With `keepAlive` enabled, press **Ctrl+B**, release, then press lowercase **d** |
-| List HUD sessions | Run `codex-hud-rs sessions` outside tmux |
-| Reattach to the same process | Run `codex-hud-rs attach ID` with the HUD session ID from the list |
-| Start a new CLI for the last conversation | Run `codex-hud-rs resume --last` in your project |
+| List HUD sessions | Run `codex-hud sessions` outside tmux |
+| Reattach to the same process | Run `codex-hud attach ID` with the HUD session ID from the list |
+| Start a new CLI for the last conversation | Run `codex-hud resume --last` in your project |
 | End the session | Exit Codex in the upper pane |
 
 The launcher prints session states in Chinese. Choose **可接回** (available) to reattach. **使用中** (busy) means a client is connected or attaching. Detach the original client first. For **需恢复管理** (unmanaged), try `attach` to recover supervision. **已失效** (expired) means the process ended or the session could not be verified.
@@ -90,9 +90,9 @@ The runtime directory defaults to `/private/tmp/codex-hud-<UID>`, where UID is y
 
 The panel stays blank until Codex sends its first status update. If the provider fails to register within 15 seconds, the panel closes and Codex keeps running. Once registered, the provider has no deadline for its first update. Git and history data arrive in the background.
 
-Run **`codex-hud-rs here`** outside tmux. A single confirmed, detached session with a working panel reconnects directly. Choose a number for multiple candidates or press Enter to cancel. No match returns 1 and never launches Codex. Run **`codex-hud-rs`** to start a separate session.
+Run **`codex-hud here`** outside tmux. A single confirmed, detached session with a working panel reconnects directly. Choose a number for multiple candidates or press Enter to cancel. No match returns 1 and never launches Codex. Run **`codex-hud`** to start a separate session.
 
-Matching uses the same `CODEX_HOME` and nearest Git worktree root. Linked worktrees, submodules and nested repositories stay separate. Outside Git, the physical directory must match. The active reader must confirm that the thread directory matches the launch directory. If account file metadata changes (including token refresh), the panel is unavailable, or the workspace is unconfirmed, verify the target before using `codex-hud-rs attach ID`. Older sessions remain accessible by ID. Reattaching retains the original settings.
+Matching uses the same `CODEX_HOME` and nearest Git worktree root. Linked worktrees, submodules and nested repositories stay separate. Outside Git, the physical directory must match. The active reader must confirm that the thread directory matches the launch directory. If account file metadata changes (including token refresh), the panel is unavailable, or the workspace is unconfirmed, verify the target before using `codex-hud attach ID`. Older sessions remain accessible by ID. Reattaching retains the original settings.
 
 To opt into automatic reattachment for bare `codex` in the zsh integration, merge `"sessions": { "keepAlive": true, "autoAttach": true }` into the top level of your settings. Both settings default to off. `autoAttach` alone has no effect. With no project match it starts a session. For multiple or busy candidates, choose an available number, type `n` for a new session, or press Enter to cancel. It never takes over a busy terminal. Retry if another launch for this project is in progress. Commands with arguments, including `resume` and `fork`, keep their original behavior.
 
@@ -141,6 +141,8 @@ With `display.nativeStatusline` set to `off`, a helper process relays Codex stdo
 
 The [extended example](local.example.json) enables options such as workspace headlines and worktree names that are off by default.
 
+The default palette targets dark terminals. Bars shrink from 10 cells to 6 when that keeps context and both quotas on one line. Add `"colors": {"track": "#566980"}` at the top level of your configuration to adjust empty bars and dividers.
+
 ## Metrics and privacy
 
 - **Git** refreshes at most once every three seconds. `*` marks local changes, including untracked files. ↑ and ↓ count commits ahead of and behind the upstream branch. `[+33 -43]` means 33 lines added and 43 deleted in tracked files across the repository compared with `HEAD`, combining staged and unstaged changes. Before the first commit, only staged changes count. Untracked files, binary files and renames with unchanged content contribute no lines. The file row shows up to six basenames with their line counts.
@@ -148,33 +150,33 @@ The [extended example](local.example.json) enables options such as workspace hea
 - **Tokens** totals include input and output. With cache details enabled, `in` excludes the cached reads shown under `cache`. Counts are rounded independently.
 - **Cache** hit rate divides cache reads by total input. Output speed includes time waiting for tools. Cost and credits come from the session data supplied by Codex.
 - **History** uses read-only queries against local Codex SQLite databases for the current thread's timing, CLI version, permissions, event counts, tool status, skill and MCP names, subagent count and goal status. The panel never displays message bodies, tool arguments or outputs. When names are available, the activity rows list up to eight per category.
-- **Account labels** are off by default. Enable both `showAuth` and `showAuthUser` under `display` to read the email claim from the ChatGPT ID token in `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). The label defaults to the username, limited to eight characters. With `authUserFullEmail: true` and `authUserLength: 0`, the full address will be visible in your terminal and screenshots.
+- **Account labels** are off by default. Enable both `showAuth` and `showAuthUser` under `display` to read the email claim from the ChatGPT ID token in `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`). The label defaults to the username, limited to eight characters. With `authUserFullEmail: true` and `authUserLength: 0`, the full address will be visible in your terminal and screenshots. Enable `showAuthPlan` to append the subscription type when available.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| Launcher missing | Run `command -v codex-hud-rs` and check that your shell loaded the `PATH` setting above |
+| Launcher missing | Run `command -v codex-hud` and check that your shell loaded the `PATH` setting above |
 | The launcher works but `codex` skips the HUD | In zsh, expect `whence -w codex` to print `codex: function`. Use `type codex` to identify the function. Automatic startup respects a different selected status line provider |
-| Only the original Codex UI appears | Try bare `codex-hud-rs` outside tmux in an interactive terminal with at least 16 rows. Pipes, redirection, `exec`, `-c` and unrecognized arguments pass through to the original CLI |
+| Only the original Codex UI appears | Try bare `codex-hud` outside tmux in an interactive terminal with at least 16 rows. Pipes, redirection, `exec`, `-c` and unrecognized arguments pass through to the original CLI |
 | The environment looks right but the HUD still doesn't appear | Check for `.codex/config.toml` in the project or its ancestors, a top-level `profile` in user settings or conflicting MCP settings. The launcher defers to Codex if it cannot determine the provider |
 | Only some metrics appear | Enlarge the terminal or press **F8**. The panel collapses below 16 rows. New sessions or missing history can leave values at `—` |
-| Launch fails with exit code 125 | Check `codex-hud-rs sessions` first. If the error includes a session ID, try reattaching before starting another process |
+| Launch fails with exit code 125 | Check `codex-hud sessions` first. If the error includes a session ID, try reattaching before starting another process |
 
 ## Update or uninstall
 
-These steps apply to the Cargo installation above. Run `codex-hud-rs sessions` to check for active or detached sessions. Wait for them to finish before replacing or removing the executable.
+These steps apply to the script installation above. Run `codex-hud sessions` to check for active or detached sessions. Wait for them to finish before replacing or removing the executable.
 
 ```sh
 cd "$HOME/src/codex-hud" &&
 git pull --ff-only &&
-cargo install --locked --path . --root "$HOME/.local/opt/codex-hud"
+./install.sh
 ```
 
 To uninstall, remove the path, configuration variable and zsh integration lines you added to your shell's startup file. Run the following command and open a new terminal. You can keep the checkout and personal settings.
 
 ```sh
-cargo uninstall --root "$HOME/.local/opt/codex-hud" codex-hud-rs
+rm "$HOME/.codex/codex-hud/codex-hud" "$HOME/.codex/codex-hud/hud.zsh"
 ```
 
 ## Development

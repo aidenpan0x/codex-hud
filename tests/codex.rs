@@ -1,6 +1,6 @@
 mod support;
 
-use codex_hud_rs::codex::{decode_status, hud_args};
+use codex_hud::codex::{decode_status, hud_args};
 use support::probe_codex;
 
 #[test]
@@ -34,6 +34,6 @@ fn scoped_command_and_status() {
     assert!(decode_status(br#"{"v":1,"type":"snapshot"}"#).is_err());
     let wrong_uri = std::str::from_utf8(line)
         .unwrap()
-        .replace(codex_hud_rs::codex::URI, "bad");
+        .replace(codex_hud::codex::URI, "bad");
     assert!(decode_status(wrong_uri.as_bytes()).is_err());
 }

@@ -475,7 +475,7 @@ async fn delayed_handoff(flag: &str) {
         panic!("lost committed release")
     };
     let store = Store::open(&f.root(), &id).unwrap();
-    let result = codex_hud_rs::session::join(&store, control).await;
+    let result = codex_hud::session::join(&store, control).await;
     assert_eq!(result.ok(), Some(42));
     until(|| f.0.path().join("receipt").exists()).await;
     assert_eq!(

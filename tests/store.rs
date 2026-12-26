@@ -1,4 +1,4 @@
-use codex_hud_rs::{
+use codex_hud::{
     store::{State, Store},
     tmux::Targets,
 };

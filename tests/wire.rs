@@ -1,4 +1,4 @@
-use codex_hud_rs::wire::{Channel, Control, Decoder, Frame, Key, Role, authorize};
+use codex_hud::wire::{Channel, Control, Decoder, Frame, Key, Role, authorize};
 const SNAPSHOT: &str = r#"{"v":1,"type":"snapshot","connection":"c3","generation":8,"seq":41,"thread":"demo","collected_at":"2026-12-19T05:00:00Z","metrics":{"context_used_pct":3,"usage_5h_left_pct":0,"usage_week_left_pct":81}}"#;
 const ACK: &str = r#"{"v":1,"type":"ack","connection":"c3","generation":8,"seq":41}"#;
 

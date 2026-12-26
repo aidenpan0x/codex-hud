@@ -1,4 +1,4 @@
-use codex_hud_rs::{
+use codex_hud::{
     metrics::{Collector, Settings},
     panel::{pages, run_panel_io},
     wire::{
@@ -547,7 +547,7 @@ async fn failed_draw_has_no_ack() {
 fn git_line_summary_is_between_project_and_quoted_title() {
     let mut s = sample();
     let mut cfg = Settings::default();
-    s.metrics.git = Some(Box::new(codex_hud_rs::wire::Git {
+    s.metrics.git = Some(Box::new(codex_hud::wire::Git {
         branch: Some("main".into()),
         modified: Some(2),
         ahead: Some(1),
@@ -582,7 +582,7 @@ fn git_line_summary_is_between_project_and_quoted_title() {
 fn narrow_metrics_keep_units_and_git_wrap_consumes_the_whole_cluster() {
     let mut s = sample();
     let mut cfg = Settings::default();
-    s.metrics.git = Some(Box::new(codex_hud_rs::wire::Git {
+    s.metrics.git = Some(Box::new(codex_hud::wire::Git {
         branch: Some("好👩‍💻Q".into()),
         ahead: Some(3),
         modified: Some(1),
@@ -886,5 +886,34 @@ async fn panel_stays_blank_on_resize_and_late_registration_until_first_snapshot(
         result.unwrap();
         let text = screen(&term);
         assert!(text.trim().is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn compact_meters_share_a_row_and_keep_empty_tracks_neutral() {
+    let mut cfg = Settings::default();
+    cfg.colors.insert("track".into(), "#536478".into());
+    for (width, size) in [(84, 6), (120, 10)] {
+        let output = pages(&sample(), (width, 40), &cfg);
+        let row = output
+            .iter()
+            .flatten()
+            .find(|row| row.to_string().starts_with("Context "))
+            .unwrap();
+        let text = row.to_string();
+        assert!(
+            text.contains(&format!("5h {} 0% left", "░".repeat(size))),
+            "{text}"
+        );
+        assert!(
+            text.contains("Weekly") && text.contains("81% left"),
+            "{text}"
+        );
+        let track = row
+            .spans
+            .iter()
+            .find(|span| span.content == "░".repeat(size))
+            .unwrap();
+        assert_eq!(track.style.fg, Some(Color::Rgb(83, 100, 120)));
     }
 }

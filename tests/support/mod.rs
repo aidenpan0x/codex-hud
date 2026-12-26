@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use codex_hud_rs::codex::{decode_status, hud_args};
-use codex_hud_rs::ownership::SenderGrant;
+use codex_hud::codex::{decode_status, hud_args};
+use codex_hud::ownership::SenderGrant;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     fs,

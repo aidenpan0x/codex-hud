@@ -41,30 +41,30 @@ tput lines
 ```sh
 git clone https://github.com/aidenpan0x/codex-hud.git "$HOME/src/codex-hud" &&
 cd "$HOME/src/codex-hud" &&
-cargo install --locked --path . --root "$HOME/.local/opt/codex-hud"
+./install.sh
 ```
 
 在当前终端启用启动器。首次运行 `sessions` 时列表可能为空。
 
 ```sh
-export PATH="$HOME/.local/opt/codex-hud/bin:$PATH"
-codex-hud-rs sessions
+export PATH="$HOME/.codex/codex-hud:$PATH"
+codex-hud sessions
 ```
 
-进入你的项目目录，运行 **`codex-hud-rs`**。上方应出现 Codex 输入区，下方显示 HUD。Cargo 只安装 `codex-hud-rs`，不会创建 `codex-hud` 别名或修改 shell 配置。
+进入你的项目目录，运行 **`codex-hud`**。上方应出现 Codex 输入区，下方显示 HUD。脚本将 `codex-hud` 和 `hud.zsh` 安装到 `~/.codex/codex-hud/`，不会修改 shell 配置。
 
 Codex 0.179.0 使用会话级配置时会进入独立模式。需要快速返回同一项目时，可开启下文的自动接回。启动器只为本次 Codex 进程传入 `--no-daemon` 和 MCP 状态栏配置，无需手动注册 MCP、选择 `/statusline` 或修改 `~/.codex/config.toml`。
 
 ### 可选的 zsh 自动启动
 
-如需直接输入 `codex` 启动底栏，将以下两行加入 `${ZDOTDIR:-$HOME}/.zshrc`，保留源码目录，再打开新标签页。只想手动启动时，在 shell 配置中只加第一行即可。
+如需直接输入 `codex` 启动底栏，将以下两行加入 `${ZDOTDIR:-$HOME}/.zshrc`，再打开新标签页。只想手动启动时，在 shell 配置中只加第一行即可。
 
 ```zsh
-export PATH="$HOME/.local/opt/codex-hud/bin:$PATH"
-source "$HOME/src/codex-hud/integration/hud.zsh"
+export PATH="$HOME/.codex/codex-hud:$PATH"
+source "$HOME/.codex/codex-hud/hud.zsh"
 ```
 
-[zsh 集成](integration/hud.zsh)会保留已有的 `codex` 别名和函数。自动模式支持交互式 `codex`、`codex resume` 和 `codex fork`。指定模型时请显式运行 `codex-hud-rs -m MODEL_ID`，将 `MODEL_ID` 换成可用模型。用 `command codex` 可临时跳过启动函数。
+[zsh 集成](integration/hud.zsh)会保留已有的 `codex` 别名和函数。自动模式支持交互式 `codex`、`codex resume` 和 `codex fork`。指定模型时请显式运行 `codex-hud -m MODEL_ID`，将 `MODEL_ID` 换成可用模型。用 `command codex` 可临时跳过启动函数。
 
 从旧版迁移时，先检查 `.zshrc` 中是否仍加载旧的 `codex/hud.zsh`。替换旧加载段，避免同名函数冲突。若曾手动注册旧版 MCP 服务，请先核实其路径，再清理指向已删除脚本的配置。
 
@@ -77,9 +77,9 @@ source "$HOME/src/codex-hud/integration/hud.zsh"
 | 目的 | 操作 |
 | --- | --- |
 | 暂时离开，保留运行中的 Codex | 启用 `keepAlive` 后按 **Ctrl+B**，松开后按小写 **d** |
-| 查看 HUD 会话 | 在普通终端运行 `codex-hud-rs sessions` |
-| 接回原进程 | 运行 `codex-hud-rs attach ID`，将 `ID` 换成列表中的 HUD 会话 ID |
-| 启动新的 CLI 继续最近的历史对话 | 在项目目录运行 `codex-hud-rs resume --last` |
+| 查看 HUD 会话 | 在普通终端运行 `codex-hud sessions` |
+| 接回原进程 | 运行 `codex-hud attach ID`，将 `ID` 换成列表中的 HUD 会话 ID |
+| 启动新的 CLI 继续最近的历史对话 | 在项目目录运行 `codex-hud resume --last` |
 | 结束会话 | 在上窗格退出 Codex |
 
 优先接回标为“可接回”的会话。“使用中”表示已有客户端或正在接入，需先从原终端分离。“需恢复管理”时可用 `attach` 尝试恢复。“已失效”表示进程已结束或无法验证该会话。
@@ -90,9 +90,9 @@ source "$HOME/src/codex-hud/integration/hud.zsh"
 
 启动时底栏保持空白，直到收到 Codex 的第一份状态数据。放行 Codex 后 15 秒内未注册状态服务时，底栏会关闭，Codex 继续运行。服务已注册时，等待第一份状态不受 15 秒限制。Git 和历史统计在后台补齐。
 
-在 tmux 外运行 **`codex-hud-rs here`**。当前项目只有一个已确认、未占用且带底栏的会话时，直接接回。存在多个候选时输入编号，回车取消。没有可接回的会话时返回 1，绝不新建。要单独新建，直接运行 **`codex-hud-rs`**。
+在 tmux 外运行 **`codex-hud here`**。当前项目只有一个已确认、未占用且带底栏的会话时，直接接回。存在多个候选时输入编号，回车取消。没有可接回的会话时返回 1，绝不新建。要单独新建，直接运行 **`codex-hud`**。
 
-匹配依据是同一个 `CODEX_HOME` 和最近的 Git 工作树根目录。关联工作树、子模块和嵌套仓库分别匹配。非 Git 项目按物理目录匹配。只有当前读者确认线程目录与启动目录一致后才允许按项目接回。账号文件元数据变化（包括凭证刷新）、底栏不可用或工作区未确认时，请核对会话并使用 `codex-hud-rs attach ID`。旧版会话没有项目记录，仍可按 ID 接回。接回会保留原进程的配置。
+匹配依据是同一个 `CODEX_HOME` 和最近的 Git 工作树根目录。关联工作树、子模块和嵌套仓库分别匹配。非 Git 项目按物理目录匹配。只有当前读者确认线程目录与启动目录一致后才允许按项目接回。账号文件元数据变化（包括凭证刷新）、底栏不可用或工作区未确认时，请核对会话并使用 `codex-hud attach ID`。旧版会话没有项目记录，仍可按 ID 接回。接回会保留原进程的配置。
 
 如需让 zsh 集成的无参数 `codex` 自动接回，将 `"sessions": { "keepAlive": true, "autoAttach": true }` 合并到配置顶层。两项默认关闭。单独设置 `autoAttach` 不生效。开启后，未匹配到项目会话时新建，有多个候选或目标被占用时可按编号选择、输入 `n` 新建或直接回车取消。已有会话不会被抢占。并发启动遇到同一项目正在创建时，请稍后重试。`resume`、`fork` 和其他带参数命令沿用原有行为。
 
@@ -141,6 +141,8 @@ mkdir -p "$HOME/.config/codex-hud"
 
 [扩展示例](local.example.json)开启了工作区标题和工作树名称，这两项默认关闭。
 
+默认配色针对深色终端。进度条在空间合适时会从 10 格缩至 6 格，让上下文和两项额度保持在同一行。可在配置文件顶层添加 `"colors": {"track": "#566980"}`，调整空槽和分隔线的颜色。
+
 ## 指标与隐私
 
 - **Git** 每 3 秒最多刷新一次。`*` 表示有本地变化，包括未跟踪文件。↑ 和 ↓ 分别表示相对上游领先和落后的提交数。`[+33 -43]` 表示整个仓库的已跟踪文件相对 `HEAD` 新增 33 行、删除 43 行，包含暂存和未暂存的变化。首次提交前只统计暂存内容。未跟踪文件、二进制文件和内容不变的重命名不计入行数。文件明细最多列出 6 个文件的名称和增删行数。
@@ -148,33 +150,33 @@ mkdir -p "$HOME/.config/codex-hud"
 - **Tokens** 总量为输入与输出之和。开启缓存明细时，`in` 扣除已在 `cache` 中列出的缓存读取量。各项分别取整。
 - **Cache** 命中率为缓存读取量除以总输入量。输出速度包含等待工具的时间。费用和积分来自 Codex 提供的会话数据。
 - **历史统计** 来自本机 Codex SQLite 数据库。HUD 按当前线程只读查询时间、CLI 版本、权限、事件计数、工具状态、技能和 MCP 名称、子代理数量及目标状态。面板不显示消息正文、工具参数或输出。技能和 MCP 各列出最多 8 个名称。
-- **账号标签** 默认关闭。在 `display` 中同时开启 `showAuth` 和 `showAuthUser` 后，HUD 会尝试从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）中的 ChatGPT 身份令牌读取邮箱。默认只显示用户名，最多 8 个字符。`authUserFullEmail: true` 与 `authUserLength: 0` 会显示完整邮箱，分享终端或截图时请留意。
+- **账号标签** 默认关闭。在 `display` 中同时开启 `showAuth` 和 `showAuthUser` 后，HUD 会尝试从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）中的 ChatGPT 身份令牌读取邮箱。默认只显示用户名，最多 8 个字符。`authUserFullEmail: true` 与 `authUserLength: 0` 会显示完整邮箱，分享终端或截图时请留意。 开启 `showAuthPlan` 后，若登录信息包含套餐类型，邮箱旁会显示套餐名称。
 
 ## 排查问题
 
 | 现象 | 检查方法 |
 | --- | --- |
-| 找不到启动器 | 用 `command -v codex-hud-rs` 检查路径，确认已加载上面的 `PATH` 设置 |
+| 找不到启动器 | 用 `command -v codex-hud` 检查路径，确认已加载上面的 `PATH` 设置 |
 | 直接运行启动器有效，输入 `codex` 却没有底栏 | 在 zsh 中用 `whence -w codex` 检查是否显示 `codex: function`，再用 `type codex` 确认函数来源。自动模式会保留其他已选的状态栏提供程序 |
-| 只看到原生 Codex | 在 tmux 之外用至少 16 行的交互终端运行不带参数的 `codex-hud-rs`。管道、重定向、`exec`、`-c` 和未识别的参数会直通原 CLI |
+| 只看到原生 Codex | 在 tmux 之外用至少 16 行的交互终端运行不带参数的 `codex-hud`。管道、重定向、`exec`、`-c` 和未识别的参数会直通原 CLI |
 | 环境正常仍没有底栏 | 检查项目或上级目录的 `.codex/config.toml`、用户配置中的 `profile` 和冲突的 MCP 配置。无法确定实际提供程序时，启动器会直通原 CLI |
 | 只看到部分指标 | 放大终端或按 **F8** 翻页。运行中缩到 16 行以下时底栏会收起。新会话或缺少本地历史数据时，部分值可能显示为 `—` |
-| 启动失败并返回 125 | 先运行 `codex-hud-rs sessions`，如有提示的会话 ID，尝试接回，避免重复启动 |
+| 启动失败并返回 125 | 先运行 `codex-hud sessions`，如有提示的会话 ID，尝试接回，避免重复启动 |
 
 ## 升级与卸载
 
-以下命令适用于上面的 Cargo 安装方式。先用 `sessions` 检查是否还有需要保留的会话，等相关会话结束后再替换或移除程序。
+以下命令适用于上面的 脚本安装方式。先用 `sessions` 检查是否还有需要保留的会话，等相关会话结束后再替换或移除程序。
 
 ```sh
 cd "$HOME/src/codex-hud" &&
 git pull --ff-only &&
-cargo install --locked --path . --root "$HOME/.local/opt/codex-hud"
+./install.sh
 ```
 
 卸载时，从 shell 启动文件中移除本次添加的路径、配置变量和 zsh 加载行，再运行以下命令并新开终端。源码和个人配置可以保留。
 
 ```sh
-cargo uninstall --root "$HOME/.local/opt/codex-hud" codex-hud-rs
+rm "$HOME/.codex/codex-hud/codex-hud" "$HOME/.codex/codex-hud/hud.zsh"
 ```
 
 ## 开发与测试

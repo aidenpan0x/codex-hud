@@ -14,7 +14,7 @@ use std::{
 const CLI: &str = r#"#!/bin/zsh -f
 case "$*" in
   "") role=direct ;;
-  *codex-hud-rs*provider*) role=rust ;;
+  *codex-hud*provider*) role=rust ;;
   *) exit 2 ;;
 esac
 echo $$ >> "$HOME/$role.calls"
@@ -71,7 +71,7 @@ impl Install {
 
     fn sessions(&self) -> Result<String> {
         let h = self.0.path();
-        let output = Command::new(h.join("trial/codex-hud-rs"))
+        let output = Command::new(h.join("trial/codex-hud"))
             .arg("sessions")
             .env_clear()
             .current_dir(h)
@@ -135,10 +135,9 @@ fn rollback_preserves_live_session() -> Result<()> {
         fs::Permissions::from_mode(0o700),
     )?;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let binary = h.join("trial/codex-hud-rs");
-    fs::copy(env!("CARGO_BIN_EXE_codex-hud-rs"), &binary)?;
+    let binary = h.join("trial/codex-hud");
+    fs::copy(env!("CARGO_BIN_EXE_codex-hud"), &binary)?;
     fs::copy(repo.join("integration/hud.zsh"), h.join("trial/hud.zsh"))?;
-    symlink(&binary, h.join(".local/bin/codex-hud-rs"))?;
     let link = h.join(".local/bin/codex-hud");
     symlink(h.join(".local/bin/codex"), &link)?;
     let wrapper = h.join("hud.zsh");
@@ -199,7 +198,7 @@ fn rollback_preserves_live_session() -> Result<()> {
     assert_ne!(restored.probe(h, "direct", "restored")?, direct_pid);
     restored.input.write_all(b"done\n")?;
     assert_eq!(restored.finish()?, 42);
-    let mut attached = install.shell(&format!("$HOME/trial/codex-hud-rs attach {id}"))?;
+    let mut attached = install.shell(&format!("$HOME/trial/codex-hud attach {id}"))?;
     wait(
         || install.sessions().unwrap() == format!("{id} 使用中\n"),
         "reattached",

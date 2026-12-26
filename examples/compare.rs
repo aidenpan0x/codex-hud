@@ -2,7 +2,7 @@
 //! followed by --smoke. Preserve stdout as NDJSON. Only the final accepted
 //! field of a full, successful run is a verdict.
 use anyhow::{Context, Result, ensure};
-use codex_hud_rs::performance::{Idle, Run, Samples, Usage, summarize};
+use codex_hud::performance::{Idle, Run, Samples, Usage, summarize};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{

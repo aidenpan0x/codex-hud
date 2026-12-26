@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use codex_hud_rs::{
+use codex_hud::{
     codex::Status,
     metrics::{Collector, Settings, sanitize},
     wire::{Decoder, Frame, Git},
@@ -156,7 +156,7 @@ fn labels_are_opt_in_and_refreshed_before_resending() {
     let dir = home.path();
     let login = |email: &str| {
         let claim =
-            URL_SAFE_NO_PAD.encode(json!({"email":email,"identity":"SECRET_CANARY"}).to_string());
+            URL_SAFE_NO_PAD.encode(json!({"email":email,"identity":"SECRET_CANARY","https://api.openai.com/auth":{"chatgpt_plan_type":"team"}}).to_string());
         let auth = json!({"auth_mode":"chatgpt","tokens":{"id_token":format!("fake.{claim}.test"),"access_token":"SECRET_CANARY"}});
         fs::write(dir.join("auth.json"), auth.to_string()).unwrap();
     };
@@ -174,6 +174,14 @@ fn labels_are_opt_in_and_refreshed_before_resending() {
     settings.display.show_auth = true;
     settings.display.show_auth_user = true;
     let mut c = Collector::new(settings.clone(), dir.into());
+    let mut display = settings.display.clone();
+    display.show_auth_plan = true;
+    display.auth_user_full_email = true;
+    display.auth_user_length = 0;
+    assert_eq!(
+        display.account_label(dir).as_deref(),
+        Some("developer@SECRET_CANARY · Business")
+    );
     let workspace = |headline: &str| {
         let mut input = state("A", dir);
         input
@@ -529,7 +537,7 @@ fn preserves_extended_palette_and_git_settings() {
 #[test]
 fn diagnostics_and_retained_exit_are_private() {
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
-    let store = codex_hud_rs::store::Store::create(&dir.path().join("run")).unwrap();
+    let store = codex_hud::store::Store::create(&dir.path().join("run")).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "metrics_survive_partial_data", "--nocapture"])
         .env("HOME", dir.path())
@@ -541,7 +549,7 @@ fn diagnostics_and_retained_exit_are_private() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET_CANARY"));
     let owner = store.claim().unwrap();
     owner
-        .save(&codex_hud_rs::store::Record {
+        .save(&codex_hud::store::Record {
             id: store.id().into(),
             tmux: store.tmux(),
             session: "$1".into(),
@@ -549,7 +557,7 @@ fn diagnostics_and_retained_exit_are_private() {
             upper: "%1".into(),
             upper_pid: std::process::id(),
             panel: None,
-            state: codex_hud_rs::store::State::Exited,
+            state: codex_hud::store::State::Exited,
         })
         .unwrap();
     owner.save_result(out.status.code().unwrap()).unwrap();

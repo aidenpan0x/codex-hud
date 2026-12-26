@@ -283,7 +283,7 @@ pub async fn select_project(root: &Path, auto: bool) -> Result<ProjectAction> {
         // Never hold a lock while waiting for input or a tmux client.
     }
     if items.is_empty() {
-        eprintln!("当前项目没有会话。使用 codex-hud-rs 新建。");
+        eprintln!("当前项目没有会话。使用 codex-hud 新建。");
         return Ok(Done(1));
     }
     let index = if items.len() == 1 && items[0].ready() {
@@ -294,7 +294,7 @@ pub async fn select_project(root: &Path, auto: bool) -> Result<ProjectAction> {
             eprintln!("  {:>2}  {}", i + 1, item.describe());
         }
         if !auto && !items.iter().any(|item| item.ready()) {
-            eprintln!("使用 codex-hud-rs 新建，或用 codex-hud-rs attach ID 手动接回。");
+            eprintln!("使用 codex-hud 新建，或用 codex-hud attach ID 手动接回。");
             return Ok(Done(1));
         }
         let new = if auto { "，n 新建" } else { "" };
