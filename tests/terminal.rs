@@ -104,8 +104,8 @@ impl Fixture {
             fs::set_permissions(h.join("codex/bin"), fs::Permissions::from_mode(0o700))?;
             symlink(h.join("codex/bin"), h.join("codex/codex"))?;
         }
-        let binary = env!("CARGO_BIN_EXE_codex-hud-rs");
-        symlink(binary, h.join("codex/codex-hud-rs"))?;
+        let binary = env!("CARGO_BIN_EXE_codex-hud");
+        symlink(binary, h.join("codex/codex-hud"))?;
         let path = format!("{}/codex:{}", h.display(), env::var("PATH")?);
         Ok(Self { home, path, root })
     }
@@ -155,7 +155,7 @@ impl Fixture {
         })
     }
     fn sessions(&self) -> String {
-        let o = Command::new(self.file("codex/codex-hud-rs"))
+        let o = Command::new(self.file("codex/codex-hud"))
             .arg("sessions")
             .env_clear()
             .env("HOME", self.home.path())
@@ -249,7 +249,7 @@ impl Peer {
         Self::in_dir(f, &f.dir())
     }
     fn in_dir(f: &Fixture, dir: &Path) -> Result<Self> {
-        let child = Command::new(f.file("codex/codex-hud-rs"))
+        let child = Command::new(f.file("codex/codex-hud"))
             .env_clear()
             .current_dir(f.home.path())
             .env("HOME", f.home.path())
@@ -341,7 +341,7 @@ while True:
     write(f'\033[2;1Hrows={size()}')
 "#,
     )?;
-    let mut t = f.shell("CODEX_HUD_CONFIG=$HOME/quiet.json codex-hud-rs")?;
+    let mut t = f.shell("CODEX_HUD_CONFIG=$HOME/quiet.json codex-hud")?;
     f.ready(&mut t);
     wait(
         || {
@@ -389,7 +389,7 @@ fn filtered_peer_uses_launcher_home() -> Result<()> {
         f.file("hud.json"),
         r#"{"display":{"showAuth":true,"showAuthUser":true}}"#,
     )?;
-    let mut t = f.shell("CODEX_HOME=$HOME/custom CODEX_HUD_CONFIG=$HOME/hud.json codex-hud-rs")?;
+    let mut t = f.shell("CODEX_HOME=$HOME/custom CODEX_HUD_CONFIG=$HOME/hud.json codex-hud")?;
     f.ready(&mut t);
     let mut peer = Peer::new(&f)?;
     wait(
@@ -413,7 +413,7 @@ fn filtered_peer_uses_launcher_home() -> Result<()> {
 fn wheel_reaches_codex_only_and_keeps_focus() -> Result<()> {
     let f = Fixture::new(true)?;
     fs::write(f.file("mouse"), "")?;
-    let mut t = f.shell("codex-hud-rs")?;
+    let mut t = f.shell("codex-hud")?;
     let pid = f.ready(&mut t);
     wait(
         || {
@@ -599,8 +599,8 @@ fn terminal_contract() -> Result<()> {
         || a.sessions() == format!("{id} 可接回\n"),
         "hangup detached",
     );
-    let mut attached = a.shell(&format!("codex-hud-rs attach {id}"))?;
-    let mut rival = a.shell(&format!("codex-hud-rs attach {id}"))?;
+    let mut attached = a.shell(&format!("codex-hud attach {id}"))?;
+    let mut rival = a.shell(&format!("codex-hud attach {id}"))?;
     wait(
         || {
             attached.drain();
@@ -616,7 +616,7 @@ fn terminal_contract() -> Result<()> {
     assert_ne!(rival.finish().0, 0);
     assert_eq!(a.ready(&mut attached), pid);
     a.verify(&pid);
-    assert_ne!(a.shell("codex-hud-rs attach invalid")?.finish().0, 0);
+    assert_ne!(a.shell("codex-hud attach invalid")?.finish().0, 0);
     wait(|| peer.read() == "null", "reconnect ACK");
     // tmux can continue suspended jobs. Instead make the next visible
     // connection stay open and never read or acknowledge its first frame.
@@ -726,11 +726,11 @@ fn shell_routes_and_preserves_arguments() -> Result<()> {
         ),
         ("codex </dev/null", vec![]),
         ("TERM=dumb codex", vec![]),
-        ("env TERM=hud-unknown-terminal codex-hud-rs", vec![]),
+        ("env TERM=hud-unknown-terminal codex-hud", vec![]),
         ("TMUX=outer codex", vec![]),
         ("codex sessions", vec!["sessions"]),
         (
-            "codex-hud-rs -c 'mcp_servers.codex-hud.enabled=false'",
+            "codex-hud -c 'mcp_servers.codex-hud.enabled=false'",
             vec!["-c", "mcp_servers.codex-hud.enabled=false"],
         ),
     ] {
@@ -865,7 +865,7 @@ fn native_hints_and_single_sender() -> Result<()> {
         f.file("hud.json"),
         r#"{"panel":{"height":6},"display":{"showUsage":false}}"#,
     )?;
-    let mut t = f.shell("NO_PROXY=127.0.0.1 CODEX_HUD_CONFIG=$HOME/hud.json codex-hud-rs")?;
+    let mut t = f.shell("NO_PROXY=127.0.0.1 CODEX_HUD_CONFIG=$HOME/hud.json codex-hud")?;
     let pid = f.ready(&mut t);
     wait(
         || {
@@ -970,17 +970,17 @@ exec "$HOME/real-tmux" "$@"
 "#,
     )?;
     fs::set_permissions(shim, fs::Permissions::from_mode(0o700))?;
-    let (code, output) = f.shell("codex-hud-rs")?.finish();
+    let (code, output) = f.shell("codex-hud")?.finish();
     assert_eq!(code, 125);
-    assert!(!output.contains("codex-hud-rs attach"), "{output}");
+    assert!(!output.contains("codex-hud attach"), "{output}");
     f.cleaned();
     fs::remove_dir(f.file("failed-once"))?;
     fs::remove_file(f.file("calls"))?;
-    let (code, output) = f.persistent_shell("codex-hud-rs")?.finish();
+    let (code, output) = f.persistent_shell("codex-hud")?.finish();
     assert_eq!(code, 125);
     assert!(f.file("failed-once").exists());
     let id = f.dir().file_name().unwrap().to_str().unwrap().to_string();
-    let retry = format!("codex-hud-rs attach {id}");
+    let retry = format!("codex-hud attach {id}");
     assert!(output.contains(&retry), "{output}");
     let mut peer = Peer::new(&f)?;
     let pid = f.show("#{pane_pid}");
@@ -1017,7 +1017,7 @@ fn here_reuses_only_a_confirmed_project_without_replaying_codex() -> Result<()> 
     fs::create_dir(f.file("sub"))?;
     fs::create_dir(f.file("linked"))?;
     fs::write(f.file("linked/.git"), "gitdir: ../.git/worktrees/linked")?;
-    let mut first = f.persistent_shell("codex-hud-rs")?;
+    let mut first = f.persistent_shell("codex-hud")?;
     let pid = f.ready(&mut first);
     let mut peer = Peer::new(&f)?;
     let cwd = f.home.path().to_str().unwrap();
@@ -1025,10 +1025,10 @@ fn here_reuses_only_a_confirmed_project_without_replaying_codex() -> Result<()> 
     first.send(b"\x02d");
     assert_eq!(first.finish().0, 0);
     wait(|| f.sessions().contains("可接回"), "available");
-    let miss = f.shell("cd linked && codex-hud-rs here")?.finish();
+    let miss = f.shell("cd linked && codex-hud here")?.finish();
     assert_eq!(miss.0, 1, "{miss:?}");
     assert!(!f.file("linked/calls").exists());
-    let mut same = f.shell("cd sub && codex-hud-rs here")?;
+    let mut same = f.shell("cd sub && codex-hud here")?;
     assert_eq!(f.ready(&mut same), pid);
     f.verify(&pid);
     assert!(!f.file("sub/calls").exists());
@@ -1088,10 +1088,10 @@ fn start_detached(f: &Fixture, command: &str) -> Result<(String, String, Peer)> 
 #[ignore = "isolated multi-session selector"]
 fn project_selector_never_picks_an_arbitrary_session() -> Result<()> {
     let f = Fixture::new(true)?;
-    let (a, pid, mut first_peer) = start_detached(&f, "codex-hud-rs")?;
-    let (b, _, _second) = start_detached(&f, "codex-hud-rs")?;
+    let (a, pid, mut first_peer) = start_detached(&f, "codex-hud")?;
+    let (b, _, _second) = start_detached(&f, "codex-hud")?;
     assert_ne!(a, b);
-    let mut picker = f.shell("codex-hud-rs here")?;
+    let mut picker = f.shell("codex-hud here")?;
     let mut out = String::new();
     wait(
         || {
@@ -1129,7 +1129,7 @@ fn project_selector_never_picks_an_arbitrary_session() -> Result<()> {
         tmux(&sock, &["display-message", "-p", "#{session_attached}"]),
         "0"
     );
-    let mut picker = f.shell("codex-hud-rs here")?;
+    let mut picker = f.shell("codex-hud here")?;
     let mut out = String::new();
     wait(
         || {
@@ -1163,7 +1163,7 @@ fn auto_attach_checks_workspace_and_never_steals_or_replays() -> Result<()> {
         f.file("auto.json"),
         r#"{"sessions":{"keepAlive":true,"autoAttach":true}}"#,
     )?;
-    let (id, pid, mut peer) = start_detached(&f, "codex-hud-rs")?;
+    let (id, pid, mut peer) = start_detached(&f, "codex-hud")?;
     let sock = f.root.join(&id).join("tmux");
     let mut resumed = f.shell(AUTO)?;
     wait(
@@ -1204,7 +1204,7 @@ fn auto_attach_checks_workspace_and_never_steals_or_replays() -> Result<()> {
         },
         "scope invalidation",
     );
-    assert_eq!(f.shell("codex-hud-rs here")?.finish().0, 1);
+    assert_eq!(f.shell("codex-hud here")?.finish().0, 1);
     let mut pick = f.shell(AUTO)?;
     let mut out = String::new();
     wait(
@@ -1269,7 +1269,7 @@ fn auto_attach_requires_unchanged_auth_and_explicit_new_still_works() -> Result<
         r#"{"sessions":{"keepAlive":true,"autoAttach":true}}"#,
     )?;
     fs::write(f.file(".codex/auth.json"), "{}")?;
-    let (id, _, _peer) = start_detached(&f, "codex-hud-rs")?;
+    let (id, _, _peer) = start_detached(&f, "codex-hud")?;
     fs::write(f.file(".codex/auth.json"), r#"{"account":"changed"}"#)?;
     let mut picker = f.shell(AUTO)?;
     let mut out = String::new();
@@ -1289,7 +1289,7 @@ fn auto_attach_requires_unchanged_auth_and_explicit_new_still_works() -> Result<
     );
     picker.send(b"\n");
     assert_ne!(picker.finish().0, 0);
-    let (other, _, _second) = start_detached(&f, "CODEX_HUD_CONFIG=$HOME/auto.json codex-hud-rs")?;
+    let (other, _, _second) = start_detached(&f, "CODEX_HUD_CONFIG=$HOME/auto.json codex-hud")?;
     assert_ne!(id, other);
     assert_eq!(fs::read_to_string(f.file("calls"))?.lines().count(), 2);
     Ok(())

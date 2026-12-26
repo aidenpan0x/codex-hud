@@ -1,4 +1,4 @@
-use codex_hud_rs::{
+use codex_hud::{
     layout::{
         Action::*,
         Layout,

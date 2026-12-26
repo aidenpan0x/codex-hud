@@ -1,4 +1,4 @@
-use codex_hud_rs::{
+use codex_hud::{
     codex::URI,
     metrics::Settings,
     provider::run_provider_io,

@@ -1,5 +1,5 @@
 //! Test-only role dispatcher. No user configuration, account, or real CLI.
-use codex_hud_rs::{
+use codex_hud::{
     launch::wait_and_exec,
     metrics::Settings,
     panel::run_panel,
@@ -27,7 +27,7 @@ async fn main() -> std::io::Result<()> {
         "__supervise"
             if Path::new("late-reply").exists() || Path::new("partial-reply").exists() =>
         {
-            use codex_hud_rs::store::{Record, State, Store};
+            use codex_hud::store::{Record, State, Store};
             use std::os::fd::AsFd;
             let dir = socket.parent().unwrap();
             let id = dir.file_name().unwrap().to_str().unwrap();
@@ -120,7 +120,7 @@ async fn main() -> std::io::Result<()> {
             if std::fs::rename("kill-first", "failed-election").is_ok() {
                 // Lose a claimed election before any response reaches the caller.
                 let dir = socket.parent().unwrap();
-                let store = codex_hud_rs::store::Store::open(
+                let store = codex_hud::store::Store::open(
                     dir.parent().unwrap(),
                     dir.file_name().unwrap().to_str().unwrap(),
                 )?;
@@ -130,7 +130,7 @@ async fn main() -> std::io::Result<()> {
                 }
             }
             // Record completed takeovers, excluding unsuccessful lock contenders.
-            codex_hud_rs::supervisor::replace(&socket).await?;
+            codex_hud::supervisor::replace(&socket).await?;
             std::fs::OpenOptions::new()
                 .append(true)
                 .create(true)
@@ -148,7 +148,7 @@ async fn main() -> std::io::Result<()> {
             run_panel(s, socket.with_file_name("data"), Settings::default()).await
         }
         "start" => {
-            use codex_hud_rs::{
+            use codex_hud::{
                 entry::{Capabilities, Entry, Invocation, Provider},
                 launch::{Launch, start_with},
                 session,
@@ -183,7 +183,7 @@ async fn main() -> std::io::Result<()> {
         "attach" => {
             let id = args.next().unwrap();
             std::process::exit(
-                codex_hud_rs::session::attach_with(&socket, id.to_str().unwrap()).await?,
+                codex_hud::session::attach_with(&socket, id.to_str().unwrap()).await?,
             )
         }
         _ => panic!(),

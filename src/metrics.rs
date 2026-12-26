@@ -78,6 +78,7 @@ pub struct Display {
     pub show_session_start_date: bool,
     pub show_last_response_at: bool,
     pub show_auth: bool,
+    pub show_auth_plan: bool,
     pub show_auth_user: bool,
     pub auth_user_full_email: bool,
     pub show_clock_seconds: bool,
@@ -163,16 +164,17 @@ impl Settings {
         let mut colors = BTreeMap::<String, String>::from(
             [
                 ("model", "#F5D58B"),
-                ("project", "#99D9A0"),
-                ("gitBranch", "#B6B1FF"),
+                ("project", "#C5D6E8"),
+                ("gitBranch", "#B8B7EE"),
                 ("context", "#67D4E5"),
                 ("usage", "#83D6A7"),
                 ("warning", "#F8BC66"),
                 ("usageWarning", "#F8BC66"),
                 ("critical", "#FF8396"),
-                ("label", "#94ADBA"),
-                ("git", "magenta"),
-                ("usageCaution", "yellow"),
+                ("label", "#A4B4C8"),
+                ("git", "#A4B4C8"),
+                ("track", "#566980"),
+                ("usageCaution", "#ECD687"),
                 ("custom", "208"),
                 ("barFilled", "█"),
                 ("barEmpty", "░"),
@@ -282,6 +284,7 @@ impl Settings {
                 show_session_start_date: d["showSessionStartDate"].as_bool().unwrap_or(true),
                 show_last_response_at: d["showLastResponseAt"].as_bool().unwrap_or(true),
                 show_auth: d["showAuth"].as_bool().unwrap_or(false),
+                show_auth_plan: d["showAuthPlan"].as_bool().unwrap_or(false),
                 show_auth_user: d["showAuthUser"].as_bool().unwrap_or(false),
                 auth_user_full_email: d["authUserFullEmail"].as_bool().unwrap_or(false),
                 show_clock_seconds: d["showClockSeconds"].as_bool().unwrap_or(false),
@@ -391,6 +394,8 @@ impl Display {
         #[derive(Deserialize)]
         struct Claim {
             email: String,
+            #[serde(rename = "https://api.openai.com/auth", default)]
+            auth: serde_json::Value,
         }
         let login: Login =
             serde_json::from_slice(&read_local(&home.join("auth.json"), 1024 * 1024).ok()?).ok()?;
@@ -404,7 +409,7 @@ impl Display {
         if parts.next().is_some() {
             return None;
         }
-        let Claim { email } =
+        let Claim { email, auth } =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
         let (user, domain) = email.split_once('@')?;
         if user.is_empty()
@@ -422,10 +427,26 @@ impl Display {
             user
         };
         let n = self.auth_user_length;
-        if n != 0 && name.graphemes(true).count() > n {
-            return Some(name.graphemes(true).take(n - 1).collect::<String>() + "…");
+        let mut label = if n != 0 && name.graphemes(true).count() > n {
+            name.graphemes(true).take(n - 1).collect::<String>() + "…"
+        } else {
+            name.to_owned()
+        };
+        if self.show_auth_plan
+            && let Some(plan) = auth["chatgpt_plan_type"].as_str()
+            && !plan.is_empty()
+            && plan.len() <= 32
+            && plan
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            label.push_str(" · ");
+            // ChatGPT Business still uses the legacy "team" claim.
+            let plan = if plan == "team" { "Business" } else { plan };
+            label.push_str(&plan[..1].to_ascii_uppercase());
+            label.push_str(&plan[1..]);
         }
-        Some(name.into())
+        Some(label)
     }
 }
 fn percent(n: u64, d: u64) -> Option<u8> {

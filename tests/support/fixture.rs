@@ -1,4 +1,4 @@
-use codex_hud_rs::{
+use codex_hud::{
     entry::{Capabilities, Entry, Invocation, Provider},
     launch::{Launch, start_with},
     store::{State, Store},

@@ -1,4 +1,4 @@
-use codex_hud_rs::{
+use codex_hud::{
     entry::{self, Capabilities, Entry, Invocation, Route},
     launch::{self, Launch},
     metrics::Settings,
@@ -61,7 +61,7 @@ async fn terminal_supported() -> bool {
 }
 
 fn retry(id: &str, reason: &str) -> Result<i32> {
-    eprintln!("Codex HUD {reason}. Try: codex-hud-rs attach {id}");
+    eprintln!("Codex HUD {reason}. Try: codex-hud attach {id}");
     Ok(125)
 }
 

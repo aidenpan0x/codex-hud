@@ -1,4 +1,4 @@
-use codex_hud_rs::entry::{Capabilities, Entry, Invocation, Provider, Route, direct, route};
+use codex_hud::entry::{Capabilities, Entry, Invocation, Provider, Route, direct, route};
 use std::{
     env,
     ffi::OsString,
@@ -240,7 +240,7 @@ fn direct_cli_replaces_launcher_for_pid_targeted_signals() {
     let cli = dir.path().join("codex");
     fs::write(&cli, "#!/bin/sh\necho $$\n").unwrap();
     fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_codex-hud-rs"))
+    let child = Command::new(env!("CARGO_BIN_EXE_codex-hud"))
         .args(["exec", "demo"])
         .env_clear()
         .env("PATH", dir.path())

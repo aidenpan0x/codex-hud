@@ -1,4 +1,4 @@
-use codex_hud_rs::performance::{Idle, Run, Samples, Usage, evaluate, summarize};
+use codex_hud::performance::{Idle, Run, Samples, Usage, evaluate, summarize};
 
 fn samples(rss: u64, cpu_ns: u64, key_ms: u64) -> Samples {
     vec![
@@ -93,7 +93,7 @@ fn pooled_nearest_rank_and_median_exclude_initial_snapshot_and_tmux() {
 #[ignore = "Rust HUD builds in disposable macOS PTYs"]
 fn smoke_replays_both_without_acceptance() {
     use std::process::Command;
-    let binary = env!("CARGO_BIN_EXE_codex-hud-rs");
+    let binary = env!("CARGO_BIN_EXE_codex-hud");
     let out = Command::new(env!("CARGO"))
         .args(["run", "--locked", "--example", "compare", "--"])
         .args([binary, binary, "--smoke"])

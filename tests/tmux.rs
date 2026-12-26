@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use codex_hud_rs::tmux::{PanelCommand, Targets, Tmux};
+use codex_hud::tmux::{PanelCommand, Targets, Tmux};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     ffi::OsString,
